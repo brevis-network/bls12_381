@@ -10,7 +10,7 @@ use crate::fp::Fp;
 #[cfg(target_os = "zkvm")]
 use {
     pico_patch_libs::{
-        io::{hint_slice, read_vec},
+        io::{read_vec, write, FD_FP2_INV, FD_FP2_SQRT},
         unconstrained,
     },
     pico_patch_libs::{
@@ -271,7 +271,8 @@ impl Fp2 {
         self.mul_r_inv_internal();
     }
 
-    /// CPU implementation of squaring. Necessary to prevent syscalls in unconstrained mode.
+    /// The squaring operation in software, for builds outside the zkVM.
+    #[cfg(not(target_os = "zkvm"))]
     pub(crate) fn cpu_square(&self) -> Fp2 {
         // Complex squaring:
         //
@@ -322,7 +323,8 @@ impl Fp2 {
         self.mul_r_inv_internal();
     }
 
-    /// CPU version of the multiplication operation. Necessary to prevent syscalls in unconstrained mode.
+    /// The multiplication operation in software, for builds outside the zkVM.
+    #[cfg(not(target_os = "zkvm"))]
     pub(crate) fn cpu_mul(&self, rhs: &Fp2) -> Fp2 {
         // F_{p^2} x F_{p^2} multiplication implemented with operand scanning (schoolbook)
         // computes the result as:
@@ -387,7 +389,8 @@ impl Fp2 {
         }
     }
 
-    /// CPU version of the addition operation. Necessary to prevent syscalls in unconstrained mode.
+    /// The addition operation in software, for builds outside the zkVM.
+    #[cfg(not(target_os = "zkvm"))]
     pub(crate) fn cpu_add(&self, rhs: &Fp2) -> Fp2 {
         Fp2 {
             c0: self.c0.cpu_add(&rhs.c0),
@@ -425,7 +428,8 @@ impl Fp2 {
         }
     }
 
-    /// CPU version of the subtraction operation. Necessary to prevent syscalls in unconstrained mode.
+    /// The subtraction operation in software, for builds outside the zkVM.
+    #[cfg(not(target_os = "zkvm"))]
     #[allow(dead_code)]
     pub(crate) fn cpu_sub(&self, rhs: &Fp2) -> Fp2 {
         Fp2 {
@@ -452,7 +456,8 @@ impl Fp2 {
         }
     }
 
-    /// CPU version of the negation operation. Necessary to prevent syscalls in unconstrained mode.
+    /// The negation operation in software, for builds outside the zkVM.
+    #[cfg(not(target_os = "zkvm"))]
     pub(crate) fn cpu_neg(&self) -> Fp2 {
         Fp2 {
             c0: self.c0.cpu_neg(),
@@ -475,7 +480,9 @@ impl Fp2 {
         }
     }
 
-    /// CPU version of the square root operation. Necessary to prevent syscalls in unconstrained mode.
+    /// Computes a square root of this element in software, returning None in the case that
+    /// this element is not a square.
+    #[cfg(not(target_os = "zkvm"))]
     pub(crate) fn cpu_sqrt(&self) -> CtOption<Self> {
         // Algorithm 9, https://eprint.iacr.org/2012/685.pdf
         // with constant time modifications.
@@ -538,38 +545,45 @@ impl Fp2 {
                 return CtOption::new(Fp2::zero(), Choice::from(1u8));
             }
 
-            // A root of the element, then a byte of 1; or a root of the element times
-            // `non_residue()`, then a byte of 0. Which of the two roots comes back is the hint's
-            // choice.
+            // The host computes the root; the block only builds the request. The host gives the
+            // root this crate computes in software, and either root passes the check.
             unconstrained! {
-               let mut buf = [0u8; 97];
-
-               if let Some(root) = self.cpu_sqrt().into_option() {
-                   let bytes = root.to_bytes();
-                   buf[..96].copy_from_slice(&bytes);
-                   buf[96] = 1;
-               } else {
-                    let has_root = self.cpu_mul(&Self::non_residue());
-                    let root = has_root.cpu_sqrt().unwrap();
-
-                    buf[..96].copy_from_slice(&root.to_bytes());
-                    buf[96] = 0;
-                }
-
-                hint_slice(&buf);
+                write(FD_FP2_SQRT, &self.sqrt_hook_request());
             }
 
-            // The root, then the status byte.
-            let hint = read_vec();
-            let (root, status) = hint.split_at(hint.len().min(96));
+            // The hook answers with a status, then a root.
+            let status = read_vec();
+            let root = read_vec();
 
-            self.sqrt_from_hint(status, root)
+            self.sqrt_from_hint(&status, &root)
         }
 
         #[cfg(not(target_os = "zkvm"))]
         {
             self.cpu_sqrt()
         }
+    }
+
+    /// The request both `Fp2` hooks start with: the length of a coefficient, then `c0`, `c1`
+    /// and `p`, each big-endian. It issues no syscall of its own: inside an unconstrained block
+    /// only the write that sends the request is allowed.
+    #[cfg(any(target_os = "zkvm", test))]
+    fn hook_request(&self) -> [u8; 4 + 3 * 48] {
+        let mut request = [0u8; 4 + 3 * 48];
+        request[..4].copy_from_slice(&48u32.to_be_bytes());
+        request[4..4 + 2 * 48].copy_from_slice(&self.to_bytes());
+        request[4 + 2 * 48..].copy_from_slice(&crate::fp::MODULUS_BYTES);
+        request
+    }
+
+    /// The square-root hook's request: [`Self::hook_request`], then [`Self::non_residue`], the
+    /// non-square the hook is to answer with when the element has no root.
+    #[cfg(any(target_os = "zkvm", test))]
+    fn sqrt_hook_request(&self) -> [u8; 4 + 5 * 48] {
+        let mut request = [0u8; 4 + 5 * 48];
+        request[..4 + 3 * 48].copy_from_slice(&self.hook_request());
+        request[4 + 3 * 48..].copy_from_slice(&Self::non_residue().to_bytes());
+        request
     }
 
     /// The element a hint gives: `c0 || c1`, each big-endian and canonical.
@@ -589,11 +603,11 @@ impl Fp2 {
         }
     }
 
-    /// The result of `sqrt` for an element that is not zero, from a hint. The hint is a status
-    /// byte and an element: 1 and a root of `self`, or 0 and a root of `self` times
+    /// The result of `sqrt` for an element that is not zero, from the square-root hook's answer:
+    /// a status of 1 and a root of `self`, or a status of 0 and a root of `self` times
     /// [`Self::non_residue`], which is not a square and so shows that `self` has no root. The
-    /// hint is the prover's to choose and is trusted with neither claim: one that does not prove
-    /// its claim panics.
+    /// answer is the prover's to choose and is trusted with neither claim: one that does not
+    /// prove its claim panics.
     #[cfg(any(target_os = "zkvm", test))]
     fn sqrt_from_hint(&self, status: &[u8], root: &[u8]) -> CtOption<Self> {
         let status: [u8; 1] = status
@@ -624,8 +638,8 @@ impl Fp2 {
         }
     }
 
-    /// The inverse of an element that is not zero, from a hint. Such an element has an inverse,
-    /// so a hint that is not it is a wrong hint, and panics.
+    /// The inverse of an element that is not zero, from the inverse hook's answer. Such an
+    /// element has an inverse, so an answer that is not it is a wrong hint, and panics.
     #[cfg(any(target_os = "zkvm", test))]
     fn inverse_from_hint(&self, inverse: &[u8]) -> Fp2 {
         let inverse = Self::from_hint(inverse);
@@ -636,9 +650,9 @@ impl Fp2 {
     }
 
     /// Computes the multiplicative inverse of this field
-    /// element, returning None in the case that this element
-    /// is zero.
-    /// CPU version of the inversion operation. Necessary to prevent syscalls in unconstrained mode.
+    /// element in software, returning None in the case that
+    /// this element is zero.
+    #[cfg(not(target_os = "zkvm"))]
     pub(crate) fn cpu_invert(&self) -> CtOption<Self> {
         // We wish to find the multiplicative inverse of a nonzero
         // element a + bu in Fp2. We leverage an identity
@@ -669,15 +683,9 @@ impl Fp2 {
 
         #[cfg(target_os = "zkvm")]
         {
+            // The host computes the inverse; the block only builds the request.
             unconstrained! {
-                // The element was previously checked to be non-zero
-                if let Some(inv) = self.cpu_invert().into_option() {
-                    let bytes = inv.to_bytes();
-
-                    hint_slice(&bytes);
-                } else {
-                    unreachable!();
-                }
+                write(FD_FP2_INV, &self.hook_request());
             }
 
             CtOption::new(self.inverse_from_hint(&read_vec()), Choice::from(1u8))
@@ -687,6 +695,7 @@ impl Fp2 {
         self.cpu_invert()
     }
 
+    #[cfg(not(target_os = "zkvm"))]
     fn pow_vartime_constrained(&self, by: &[u64; 6]) -> Self {
         let mut res = Self::one();
         for e in by.iter().rev() {
@@ -1346,6 +1355,48 @@ fn add_modulus(coefficient: &mut [u8]) {
         carry = sum >> 8;
     }
     assert_eq!(carry, 0);
+}
+
+#[test]
+fn test_hook_requests() {
+    let request = three_plus_five_u().hook_request();
+
+    // p - 1, then p.
+    let mut modulus = (-Fp::one()).to_bytes();
+    modulus[47] += 1;
+
+    assert_eq!(request[..4], [0, 0, 0, 48]);
+    assert_eq!(request[4..51], [0; 47]);
+    assert_eq!(request[51], 3);
+    assert_eq!(request[52..99], [0; 47]);
+    assert_eq!(request[99], 5);
+    assert_eq!(request[100..], modulus);
+
+    let sqrt_request = three_plus_five_u().sqrt_hook_request();
+
+    // The same, then 1 + u.
+    assert_eq!(sqrt_request[..148], request);
+    assert_eq!(sqrt_request[148..195], [0; 47]);
+    assert_eq!(sqrt_request[195], 1);
+    assert_eq!(sqrt_request[196..243], [0; 47]);
+    assert_eq!(sqrt_request[243], 1);
+}
+
+/// The host's hook is tested to give these roots, in `pico-vm`'s `hook::tests`. They are the
+/// roots this crate computes in software, so `sqrt` returns the same value on either path.
+#[test]
+fn test_sqrt_gives_the_roots_the_hook_gives() {
+    let u = Fp2 {
+        c0: Fp::zero(),
+        c1: Fp::one(),
+    };
+
+    assert_eq!(
+        three_plus_five_u().square().sqrt().unwrap(),
+        three_plus_five_u()
+    );
+    assert_eq!(Fp2::one().sqrt().unwrap(), -Fp2::one());
+    assert_eq!((-Fp2::one()).sqrt().unwrap(), -u);
 }
 
 #[test]

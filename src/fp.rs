@@ -10,10 +10,7 @@ use crate::util::{adc, mac, sbb};
 
 #[cfg(target_os = "zkvm")]
 use {
-    pico_patch_libs::{
-        io::{hint_slice, read_vec},
-        unconstrained,
-    },
+    pico_patch_libs::{io::read_vec, unconstrained},
     pico_patch_libs::{
         syscall_bls12381_fp_addmod, syscall_bls12381_fp_mulmod, syscall_bls12381_fp_submod,
     },
@@ -87,6 +84,23 @@ pub(crate) const MODULUS: [u64; 6] = [
     0x4b1b_a7b6_434b_acd7,
     0x1a01_11ea_397f_e69a,
 ];
+
+/// p, big-endian.
+#[cfg(any(target_os = "zkvm", test))]
+pub(crate) const MODULUS_BYTES: [u8; 48] = {
+    let mut bytes = [0u8; 48];
+    let mut i = 0;
+    while i < 6 {
+        let limb = MODULUS[5 - i].to_be_bytes();
+        let mut j = 0;
+        while j < 8 {
+            bytes[8 * i + j] = limb[j];
+            j += 1;
+        }
+        i += 1;
+    }
+    bytes
+};
 
 /// INV = -(p^{-1} mod 2^64) mod 2^64
 const INV: u64 = 0x89f3_fffc_fffc_fffd;
@@ -326,7 +340,8 @@ impl Fp {
         Fp(v)
     }
 
-    /// CPU version of the exponentiation operation. Necessary to prevent syscalls in unconstrained mode.
+    /// The exponentiation operation in software, for builds outside the zkVM.
+    #[cfg(not(target_os = "zkvm"))]
     pub(crate) fn cpu_pow_vartime(&self, by: &[u64; 6]) -> Self {
         let mut res = Self::one();
         for e in by.iter().rev() {
@@ -359,7 +374,8 @@ impl Fp {
     }
 
     #[inline]
-    /// CPU version of the square-root operation. Necessary to prevent syscalls in unconstrained mode.
+    /// The square-root operation in software, for builds outside the zkVM.
+    #[cfg(not(target_os = "zkvm"))]
     pub(crate) fn cpu_sqrt(&self) -> CtOption<Self> {
         // We use Shank's method, as p = 3 (mod 4). This means
         // we only need to exponentiate by (p+1)/4. This only
@@ -447,7 +463,8 @@ impl Fp {
     }
 
     #[inline]
-    /// CPU version of the inversion operation. Necessary to prevent syscalls in unconstrained mode.
+    /// The inversion operation in software, for builds outside the zkVM.
+    #[cfg(not(target_os = "zkvm"))]
     pub(crate) fn cpu_invert(&self) -> CtOption<Self> {
         // Exponentiate by p - 2
         let inv = self.cpu_pow_vartime(&[
@@ -519,7 +536,8 @@ impl Fp {
     }
 
     #[inline]
-    /// CPU version of the addition operation. Necessary to prevent syscalls in unconstrained mode.
+    /// The addition operation in software, for builds outside the zkVM.
+    #[cfg(not(target_os = "zkvm"))]
     pub(crate) fn cpu_add(&self, rhs: &Fp) -> Fp {
         let (d0, carry) = adc(self.0[0], rhs.0[0], 0);
         let (d1, carry) = adc(self.0[1], rhs.0[1], carry);
@@ -548,7 +566,8 @@ impl Fp {
         }
     }
 
-    /// CPU version of the negation operation. Necessary to prevent syscalls in unconstrained mode.
+    /// The negation operation in software, for builds outside the zkVM.
+    #[cfg(not(target_os = "zkvm"))]
     pub(crate) fn cpu_neg(&self) -> Fp {
         let (d0, borrow) = sbb(MODULUS[0], self.0[0], 0);
         let (d1, borrow) = sbb(MODULUS[1], self.0[1], borrow);
@@ -615,7 +634,8 @@ impl Fp {
     }
 
     #[inline]
-    /// CPU version of the subtraction operation. Necessary to prevent syscalls in unconstrained mode.
+    /// The subtraction operation in software, for builds outside the zkVM.
+    #[cfg(not(target_os = "zkvm"))]
     pub(crate) fn cpu_sub(&self, rhs: &Fp) -> Fp {
         self.cpu_add(&rhs.cpu_neg())
     }
@@ -639,6 +659,7 @@ impl Fp {
     /// Implements Algorithm 2 from Patrick Longa's
     /// [ePrint 2022-367](https://eprint.iacr.org/2022/367) §3.
     #[inline]
+    #[cfg(not(target_os = "zkvm"))]
     pub(crate) fn sum_of_products_cpu<const T: usize>(a: [Fp; T], b: [Fp; T]) -> Fp {
         // For a single `a x b` multiplication, operand scanning (schoolbook) takes each
         // limb of `a` in turn, and multiplies it by all of the limbs of `b` to compute
@@ -786,7 +807,8 @@ impl Fp {
     }
 
     #[inline]
-    /// CPU version of the multiplication operation. Necessary to prevent syscalls in unconstrained mode.
+    /// The multiplication operation in software, for builds outside the zkVM.
+    #[cfg(not(target_os = "zkvm"))]
     pub(crate) fn cpu_mul(&self, rhs: &Fp) -> Fp {
         let (t0, carry) = mac(0, self.0[0], rhs.0[0], 0);
         let (t1, carry) = mac(0, self.0[0], rhs.0[1], carry);
@@ -886,7 +908,8 @@ impl Fp {
         self.mul_r_inv_internal();
     }
 
-    /// CPU version of the squaring operation. Necessary to prevent syscalls in unconstrained mode.
+    /// The squaring operation in software, for builds outside the zkVM.
+    #[cfg(not(target_os = "zkvm"))]
     pub(crate) fn cpu_square(&self) -> Self {
         let (t1, carry) = mac(0, self.0[0], self.0[1], 0);
         let (t2, carry) = mac(0, self.0[0], self.0[2], carry);
