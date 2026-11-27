@@ -1,7 +1,7 @@
-//! Variable-time $\mathbb{G}_2$ scalar multiplication, for the zkVM, where the prover knows every
-//! input anyway: a windowed single multiplication, a multiscalar multiplication that splits each
-//! scalar into four 64-bit digits with the $\psi$ endomorphism before Straus or Pippenger, and
-//! the subgroup check.
+//! Variable-time $\mathbb{G}_2$ arithmetic for the zkVM, where the prover knows every input
+//! anyway: the addition of two affine points, a windowed single multiplication, a multiscalar
+//! multiplication that splits each scalar into four 64-bit digits with the $\psi$ endomorphism
+//! before Straus or Pippenger, and the subgroup check.
 //!
 //! The algorithms run over [`G2Ops`]: projective points off the zkVM, and in it [`RawG2`], affine
 //! points in canonical coordinates whose additions and doublings are the G2 precompiles.
@@ -156,7 +156,11 @@ impl RawG2 {
         }
         #[cfg(not(target_os = "zkvm"))]
         {
-            debug_assert!(self.x() != other.x(), "the add syscall refuses equal x");
+            assert!(
+                !self.infinity && !other.infinity,
+                "the add syscall has no point at infinity"
+            );
+            assert!(self.x() != other.x(), "the add syscall refuses equal x");
             let sum = G2Projective::from(self.to_affine()) + G2Projective::from(other.to_affine());
             RawG2::from_affine(&G2Affine::from(sum))
         }
@@ -175,7 +179,11 @@ impl RawG2 {
         }
         #[cfg(not(target_os = "zkvm"))]
         {
-            debug_assert!(
+            assert!(
+                !self.infinity,
+                "the double syscall has no point at infinity"
+            );
+            assert!(
                 self.y().iter().any(|&l| l != 0),
                 "the double syscall refuses y = 0"
             );
@@ -183,6 +191,19 @@ impl RawG2 {
                 G2Projective::from(self.to_affine()).double(),
             ))
         }
+    }
+}
+
+impl RawG2 {
+    /// Panics unless `other = -self`. Out of line, so that [`G2Ops::plus`], the inner loop of the
+    /// multiplications, carries only a call for it.
+    #[cold]
+    #[inline(never)]
+    fn assert_opposite(&self, other: &Self) {
+        assert!(
+            self.negated() == *other,
+            "two points of the curve with one x are equal or opposite"
+        );
     }
 }
 
@@ -214,7 +235,8 @@ impl G2Ops for RawG2 {
         } else if self.y() == other.y() {
             self.twice()
         } else {
-            // the same x and another y: `other = -self`
+            // The same x and another y. On the curve that leaves only `other = -self`.
+            self.assert_opposite(other);
             RawG2::IDENTITY
         }
     }
@@ -244,6 +266,15 @@ impl G2Ops for RawG2 {
     fn into_projective(self) -> G2Projective {
         G2Projective::from(self.to_affine())
     }
+}
+
+/// `p + q` for two points on the curve, in the subgroup or not, as [`G2Affine::add_affine`]
+/// computes it in the zkVM: the add precompile for two different `x`, the double precompile for
+/// `p = q`, neither for `p = -q` or a point at infinity.
+pub(crate) fn add_on_precompiles(p: &G2Affine, q: &G2Affine) -> G2Affine {
+    RawG2::from_affine(p)
+        .plus(&RawG2::from_affine(q))
+        .to_affine()
 }
 
 /// The accumulator the zkVM proves with, and projective points elsewhere.
@@ -629,6 +660,165 @@ mod tests {
         assert_eq!(p.plus(&id), p);
         assert_eq!(id.plus(&p), p);
         assert_eq!(id.twice(), id);
+    }
+
+    fn fp(value: u64) -> Fp {
+        let mut bytes = [0u8; 48];
+        bytes[40..].copy_from_slice(&value.to_be_bytes());
+        Fp::from_bytes(&bytes).unwrap()
+    }
+
+    /// The point of the curve at `x = c0 + c1 u`, when there is one.
+    fn with_x(c0: u64, c1: u64) -> Option<G2Affine> {
+        let x = Fp2 {
+            c0: fp(c0),
+            c1: fp(c1),
+        };
+        // y^2 = x^3 + 4(u + 1)
+        let b = Fp2 {
+            c0: fp(4),
+            c1: fp(4),
+        };
+        let y = Option::<Fp2>::from((x.square() * x + b).sqrt())?;
+        let p = G2Affine {
+            x,
+            y,
+            infinity: Choice::from(0),
+        };
+        assert!(bool::from(p.is_on_curve()));
+        Some(p)
+    }
+
+    /// A point on the curve and outside the subgroup, from the first small `x` with a `y`.
+    fn outside_the_subgroup() -> G2Affine {
+        (1u64..)
+            .find_map(|i| with_x(i, 0).filter(|p| !bool::from(p.is_torsion_free())))
+            .unwrap()
+    }
+
+    #[test]
+    fn add_affine_is_the_group_addition_on_both_paths() {
+        let mut rng = rng();
+        let p = G2Affine::from(G2Projective::random(&mut rng));
+        let q = G2Affine::from(G2Projective::random(&mut rng));
+        let (r, id) = (outside_the_subgroup(), G2Affine::identity());
+        for (a, b) in [
+            (p, q),
+            (p, p),
+            (p, -p),
+            (p, id),
+            (id, p),
+            (id, id),
+            (r, p),
+            (r, r),
+            (r, -r),
+        ] {
+            let expected = G2Affine::from(G2Projective::from(a) + G2Projective::from(b));
+            assert_eq!(a.add_affine(&b), expected);
+            // What `add_affine` runs in the zkVM, here on the software stand-ins for the
+            // precompiles, which refuse the operands the precompiles refuse.
+            assert_eq!(add_on_precompiles(&a, &b), expected);
+        }
+    }
+
+    /// Two `x` that agree in one coefficient are two different `x`.
+    #[test]
+    fn add_on_precompiles_compares_both_coefficients_of_x() {
+        // the first two points with `x.c0 = 1`, and the first two with `x.c1 = 1`
+        let mut one_c0 = (0u64..).filter_map(|c1| with_x(1, c1));
+        let mut one_c1 = (0u64..).filter_map(|c0| with_x(c0, 1));
+        for (a, b) in [
+            (one_c0.next().unwrap(), one_c0.next().unwrap()),
+            (one_c1.next().unwrap(), one_c1.next().unwrap()),
+        ] {
+            assert!(a.x != b.x && (a.x.c0 == b.x.c0 || a.x.c1 == b.x.c1));
+            for (a, b) in [(a, b), (b, a), (a, -b)] {
+                let expected = G2Affine::from(G2Projective::from(a) + G2Projective::from(b));
+                assert_eq!(a.add_affine(&b), expected);
+                assert_eq!(add_on_precompiles(&a, &b), expected);
+            }
+        }
+    }
+
+    /// No point of the curve has `y = 0`. A point off it that has is its own opposite, and the
+    /// double precompile refuses it.
+    #[test]
+    fn raw_doubling_with_y_zero_is_the_identity() {
+        let p = RawG2::from_affine(&G2Affine {
+            x: Fp2::one(),
+            y: Fp2::zero(),
+            infinity: Choice::from(0),
+        });
+        assert_eq!(p.negated(), p);
+        assert_eq!(p.twice(), RawG2::IDENTITY);
+        assert_eq!(p.plus(&p), RawG2::IDENTITY);
+    }
+
+    // The stand-ins refuse what the precompiles refuse.
+
+    #[test]
+    #[should_panic(expected = "the add syscall refuses equal x")]
+    fn the_add_stand_in_refuses_a_point_and_itself() {
+        let p = RawG2::from_affine(&G2Affine::generator());
+
+        p.add_distinct(&p);
+    }
+
+    #[test]
+    #[should_panic(expected = "the add syscall refuses equal x")]
+    fn the_add_stand_in_refuses_opposite_points() {
+        let p = RawG2::from_affine(&G2Affine::generator());
+
+        p.add_distinct(&p.negated());
+    }
+
+    #[test]
+    #[should_panic(expected = "the add syscall has no point at infinity")]
+    fn the_add_stand_in_refuses_the_point_at_infinity_on_the_left() {
+        let p = RawG2::from_affine(&G2Affine::generator());
+
+        RawG2::IDENTITY.add_distinct(&p);
+    }
+
+    #[test]
+    #[should_panic(expected = "the add syscall has no point at infinity")]
+    fn the_add_stand_in_refuses_the_point_at_infinity_on_the_right() {
+        let p = RawG2::from_affine(&G2Affine::generator());
+
+        p.add_distinct(&RawG2::IDENTITY);
+    }
+
+    #[test]
+    #[should_panic(expected = "the double syscall has no point at infinity")]
+    fn the_double_stand_in_refuses_the_point_at_infinity() {
+        RawG2::IDENTITY.double_nonzero_y();
+    }
+
+    #[test]
+    #[should_panic(expected = "the double syscall refuses y = 0")]
+    fn the_double_stand_in_refuses_y_zero() {
+        let p = RawG2::from_affine(&G2Affine {
+            x: Fp2::one(),
+            y: Fp2::zero(),
+            infinity: Choice::from(0),
+        });
+
+        p.double_nonzero_y();
+    }
+
+    /// A point off the curve: the x of a point of the curve, and its y plus one.
+    #[test]
+    #[should_panic(expected = "two points of the curve with one x are equal or opposite")]
+    fn add_on_precompiles_refuses_one_x_with_two_unrelated_ys() {
+        let p = G2Affine::generator();
+        let off_the_curve = G2Affine {
+            x: p.x,
+            y: p.y + Fp2::one(),
+            infinity: Choice::from(0),
+        };
+        assert!(!bool::from(off_the_curve.is_on_curve()));
+
+        add_on_precompiles(&p, &off_the_curve);
     }
 
     #[test]
