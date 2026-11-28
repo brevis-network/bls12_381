@@ -520,6 +520,22 @@ impl Scalar {
         CtOption::new(t0, !self.ct_eq(&Self::zero()))
     }
 
+    /// The inverse of a scalar that is not zero, from a hint: 32 little-endian bytes of a
+    /// canonical scalar. The hint is the prover's to choose, its length too. Such a scalar has
+    /// an inverse, so a hint that is not it is a wrong hint, and panics.
+    #[cfg(any(target_os = "zkvm", test))]
+    fn inverse_from_hint(&self, hint: &[u8]) -> Scalar {
+        let hint: &[u8; 32] = hint.try_into().expect("Invalid hint: a scalar is 32 bytes");
+        let inverse = Scalar::from_bytes(hint).expect("Invalid hint: a scalar is canonical");
+
+        assert!(
+            self * inverse == Scalar::one(),
+            "Invalid hint: Scalar invert"
+        );
+
+        inverse
+    }
+
     pub fn invert(&self) -> CtOption<Self> {
         #[cfg(target_os = "zkvm")]
         {
@@ -533,19 +549,7 @@ impl Scalar {
                 });
                 hint_slice(&buf);
             }
-            let byte_vec = read_vec();
-
-            // Safety:
-            //
-            // - The byte_vec is guaranteed to be 32 bytes long because we just pushed it,
-            // and the executor always pushes to the front of the input buffer.
-            //
-            // `from_scalar` just clones the bytes before byte_vec is dropped.
-            let bytes = unsafe { &*(byte_vec.as_ptr() as *const [u8; 32]) };
-            let inv = Scalar::from_bytes(bytes).unwrap();
-
-            assert!(self * &inv == Scalar::one(), "Invalid hint: Scalar invert");
-            return CtOption::new(inv, Choice::from(1u8));
+            return CtOption::new(self.inverse_from_hint(&read_vec()), Choice::from(1u8));
         }
         #[cfg(not(target_os = "zkvm"))]
         {
@@ -1308,6 +1312,66 @@ fn test_inversion() {
 
         tmp.add_assign(&R2);
     }
+}
+
+/// A scalar's little-endian bytes as `inverse_from_hint` takes them.
+#[cfg(test)]
+fn inverse_hint(bytes: [u8; 32]) -> [u8; 32] {
+    bytes
+}
+
+#[test]
+fn test_inverse_from_hint() {
+    for a in [Scalar::one(), Scalar::from(0x0102_0304u64), -Scalar::one()] {
+        let inv = a.invert().unwrap();
+
+        assert_eq!(a.inverse_from_hint(&inverse_hint(inv.to_bytes())), inv);
+    }
+}
+
+#[test]
+#[should_panic(expected = "Invalid hint: Scalar invert")]
+fn test_inverse_from_wrong_hint() {
+    let a = Scalar::from(0x0102_0304u64);
+
+    a.inverse_from_hint(&inverse_hint(a.to_bytes()));
+}
+
+#[test]
+#[should_panic(expected = "Invalid hint: Scalar invert")]
+fn test_inverse_from_zero_hint() {
+    Scalar::from(5).inverse_from_hint(&[0; 32]);
+}
+
+#[test]
+#[should_panic(expected = "Invalid hint: a scalar is 32 bytes")]
+fn test_inverse_from_short_hint() {
+    Scalar::one().inverse_from_hint(&[0; 31]);
+}
+
+#[test]
+#[should_panic(expected = "Invalid hint: a scalar is 32 bytes")]
+fn test_inverse_from_long_hint() {
+    Scalar::one().inverse_from_hint(&[0; 33]);
+}
+
+/// The inverse plus the modulus: the same residue, not reduced.
+#[test]
+#[should_panic(expected = "Invalid hint: a scalar is canonical")]
+fn test_inverse_from_hint_that_is_not_reduced() {
+    let a = Scalar::from(5);
+    let mut modulus = (-Scalar::one()).to_bytes();
+    modulus[0] += 1;
+    let mut sum = a.invert().unwrap().to_bytes();
+    let mut carry = 0;
+    for (byte, m) in sum.iter_mut().zip(modulus) {
+        let wide = u16::from(*byte) + u16::from(m) + carry;
+        *byte = wide as u8;
+        carry = wide >> 8;
+    }
+    assert_eq!(carry, 0);
+
+    a.inverse_from_hint(&inverse_hint(sum));
 }
 
 #[test]

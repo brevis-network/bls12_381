@@ -386,43 +386,64 @@ impl Fp {
                 return CtOption::new(Self::zero(), Choice::from(1u8));
             }
 
-            let nqr = Self::from_bytes(&{
-                let mut buf = [0; 48];
-                buf[47] = 2;
-                buf
-            })
-            .unwrap();
-
             // Use a hook to see if we can decompress with the syscall.
             pico_patch_libs::unconstrained! {
                 pico_patch_libs::io::write(pico_patch_libs::io::FD_BLS12_381_SQRT, &self.to_bytes());
             }
 
-            // The first byte is the status of the sqrt syscall.
-            let status = read_vec()[0];
-            // Assert the hook only writes back 48 bytes.
-            let byte_vec = read_vec().try_into().unwrap();
+            // The hook answers with a status, then a root.
+            let status = read_vec();
+            let root = read_vec();
 
-            match status {
-                0 => {
-                    let root = Fp::from_bytes(&byte_vec).unwrap();
-
-                    assert!(root * root == *self * nqr);
-
-                    CtOption::new(Fp::zero(), Choice::from(0u8))
-                }
-                _ => {
-                    let root = Fp::from_bytes(&byte_vec).unwrap();
-
-                    assert!(root * root == *self);
-
-                    CtOption::new(root, Choice::from(1u8))
-                }
-            }
+            self.sqrt_from_hint(&status, &root)
         }
 
         #[cfg(not(target_os = "zkvm"))]
         self.cpu_sqrt()
+    }
+
+    /// The result of `sqrt` for an element that is not zero, from the square-root hook's answer:
+    /// a status of 1 and a root of `self`, or a status of 0 and a root of `self` times 2, which
+    /// is not a square and so shows that `self` has no root. The answer is the prover's to choose
+    /// and is trusted with neither claim: one that does not prove its claim panics.
+    #[cfg(any(target_os = "zkvm", test))]
+    fn sqrt_from_hint(&self, status: &[u8], root: &[u8]) -> CtOption<Self> {
+        let status: [u8; 1] = status
+            .try_into()
+            .expect("Invalid hint: the status of an Fp sqrt is one byte");
+        let root: &[u8; 48] = root
+            .try_into()
+            .expect("Invalid hint: an Fp element is 48 bytes");
+        let root = Fp::from_bytes(root).expect("Invalid hint: an Fp element is canonical");
+
+        match status[0] {
+            1 => {
+                assert!(root * root == *self, "Invalid hint: not a square root");
+
+                CtOption::new(root, Choice::from(1u8))
+            }
+            0 => {
+                let nqr = Self::from_bytes(&{
+                    let mut buf = [0; 48];
+                    buf[47] = 2;
+                    buf
+                })
+                .unwrap();
+
+                // A root that shows a non-square is never zero.
+                assert!(
+                    !bool::from(root.is_zero()),
+                    "Invalid hint: zero shows nothing"
+                );
+                assert!(
+                    root * root == *self * nqr,
+                    "Invalid hint: no proof that the element is not a square"
+                );
+
+                CtOption::new(Fp::zero(), Choice::from(0u8))
+            }
+            _ => panic!("Invalid hint: the status of an Fp sqrt is 0 or 1"),
+        }
     }
 
     #[inline]
@@ -1278,4 +1299,120 @@ fn test_zeroize() {
     let mut a = Fp::one();
     a.zeroize();
     assert!(bool::from(a.is_zero()));
+}
+
+/// 5, as the square-root hook writes an element.
+#[cfg(test)]
+fn five() -> Fp {
+    let mut bytes = [0u8; 48];
+    bytes[47] = 5;
+    Fp::from_bytes(&bytes).unwrap()
+}
+
+#[test]
+fn test_sqrt_from_hint() {
+    let square = five().square();
+
+    // Either root is one.
+    assert_eq!(
+        square.sqrt_from_hint(&[1], &five().to_bytes()).unwrap(),
+        five()
+    );
+    assert_eq!(
+        square.sqrt_from_hint(&[1], &(-five()).to_bytes()).unwrap(),
+        -five()
+    );
+
+    // 2 is not a square, and 2 is a root of 2 times 2.
+    let two = Fp::one() + Fp::one();
+
+    assert!(bool::from(two.sqrt().is_none()));
+    assert!(bool::from(
+        two.sqrt_from_hint(&[0], &two.to_bytes()).is_none()
+    ));
+}
+
+#[test]
+#[should_panic(expected = "Invalid hint: not a square root")]
+fn test_sqrt_from_wrong_hint() {
+    let _ = five().square().sqrt_from_hint(&[1], &Fp::one().to_bytes());
+}
+
+/// 2 is a root of 2 times 2, not of 2.
+#[test]
+#[should_panic(expected = "Invalid hint: not a square root")]
+fn test_sqrt_from_hint_that_calls_a_non_square_a_square() {
+    let two = Fp::one() + Fp::one();
+
+    let _ = two.sqrt_from_hint(&[1], &two.to_bytes());
+}
+
+#[test]
+#[should_panic(expected = "Invalid hint: no proof that the element is not a square")]
+fn test_sqrt_from_hint_that_calls_a_square_a_non_square() {
+    let _ = five().square().sqrt_from_hint(&[0], &five().to_bytes());
+}
+
+#[test]
+#[should_panic(expected = "Invalid hint: zero shows nothing")]
+fn test_sqrt_from_zero_hint_that_calls_a_square_a_non_square() {
+    let _ = five().square().sqrt_from_hint(&[0], &[0; 48]);
+}
+
+/// Zero is a root of zero times anything.
+#[test]
+#[should_panic(expected = "Invalid hint: zero shows nothing")]
+fn test_sqrt_from_hint_that_calls_zero_a_non_square() {
+    let _ = Fp::zero().sqrt_from_hint(&[0], &[0; 48]);
+}
+
+// A true root with a status that is neither 0 nor 1.
+
+#[test]
+#[should_panic(expected = "Invalid hint: the status of an Fp sqrt is 0 or 1")]
+fn test_sqrt_from_hint_with_status_2() {
+    let _ = five().square().sqrt_from_hint(&[2], &five().to_bytes());
+}
+
+#[test]
+#[should_panic(expected = "Invalid hint: the status of an Fp sqrt is 0 or 1")]
+fn test_sqrt_from_hint_with_status_255() {
+    let _ = five().square().sqrt_from_hint(&[255], &five().to_bytes());
+}
+
+#[test]
+#[should_panic(expected = "Invalid hint: the status of an Fp sqrt is one byte")]
+fn test_sqrt_from_hint_without_status() {
+    let _ = five().square().sqrt_from_hint(&[], &five().to_bytes());
+}
+
+#[test]
+#[should_panic(expected = "Invalid hint: the status of an Fp sqrt is one byte")]
+fn test_sqrt_from_hint_with_two_status_bytes() {
+    let _ = five().square().sqrt_from_hint(&[1, 1], &five().to_bytes());
+}
+
+#[test]
+#[should_panic(expected = "Invalid hint: an Fp element is 48 bytes")]
+fn test_sqrt_from_short_hint() {
+    let _ = five()
+        .square()
+        .sqrt_from_hint(&[1], &five().to_bytes()[1..]);
+}
+
+#[test]
+#[should_panic(expected = "Invalid hint: an Fp element is 48 bytes")]
+fn test_sqrt_from_long_hint() {
+    let _ = five().square().sqrt_from_hint(&[1], &[0; 49]);
+}
+
+/// p + 5: a root of 25, not reduced.
+#[test]
+#[should_panic(expected = "Invalid hint: an Fp element is canonical")]
+fn test_sqrt_from_hint_with_root_not_reduced() {
+    let mut root = (-Fp::one()).to_bytes();
+    assert!(root[47] < 250);
+    root[47] += 6;
+
+    let _ = five().square().sqrt_from_hint(&[1], &root);
 }
