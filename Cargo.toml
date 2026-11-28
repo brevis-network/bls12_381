@@ -30,7 +30,10 @@ hex = { version = "0.4", optional = true, default-features = false, features = [
 ] }
 
 [target.'cfg(target_os = "zkvm")'.dependencies]
-pico-patch-libs = { git = "https://github.com/brevis-network/pico.git", branch = "rv64" }
+# This crate follows pico's dev branch at a pinned commit. To pick up a change in pico-patch-libs,
+# move this rev; pico then moves its pin of this crate. docs/patched-crates.md in pico has the
+# steps and the checks.
+pico-patch-libs = { git = "https://github.com/brevis-network/pico", rev = "7de129bba0daa7808989c408a5b7611abedf100e" }
 # local debug
 # pico-patch-libs = { path = "../../brevis-vm/sdk/patch-libs" }
 

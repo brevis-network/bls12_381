@@ -19,13 +19,8 @@ use crate::g2::{G2Affine, G2Projective};
 use crate::Scalar;
 use subtle::Choice;
 
-// Declared here rather than imported from `pico_patch_libs`: the patch-libs revision this crate
-// pins predates the G2 syscalls, which pico-sdk defines.
 #[cfg(target_os = "zkvm")]
-extern "C" {
-    fn syscall_bls12381_g2_add(p: *mut [u64; 24], q: *const [u64; 24]);
-    fn syscall_bls12381_g2_double(p: *mut [u64; 24]);
-}
+use pico_patch_libs::{syscall_bls12381_g2_add, syscall_bls12381_g2_double};
 
 /// The group operations the algorithms need.
 pub(crate) trait G2Ops: Copy {
