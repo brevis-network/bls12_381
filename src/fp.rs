@@ -10,10 +10,7 @@ use crate::util::{adc, mac, sbb};
 
 #[cfg(target_os = "zkvm")]
 use {
-    pico_patch_libs::{
-        io::{hint_slice, read_vec},
-        unconstrained,
-    },
+    pico_patch_libs::{io::read_vec, unconstrained},
     pico_patch_libs::{
         syscall_bls12381_fp_addmod, syscall_bls12381_fp_mulmod, syscall_bls12381_fp_submod,
     },
@@ -87,6 +84,23 @@ pub(crate) const MODULUS: [u64; 6] = [
     0x4b1b_a7b6_434b_acd7,
     0x1a01_11ea_397f_e69a,
 ];
+
+/// p, big-endian.
+#[cfg(any(target_os = "zkvm", test))]
+pub(crate) const MODULUS_BYTES: [u8; 48] = {
+    let mut bytes = [0u8; 48];
+    let mut i = 0;
+    while i < 6 {
+        let limb = MODULUS[5 - i].to_be_bytes();
+        let mut j = 0;
+        while j < 8 {
+            bytes[8 * i + j] = limb[j];
+            j += 1;
+        }
+        i += 1;
+    }
+    bytes
+};
 
 /// INV = -(p^{-1} mod 2^64) mod 2^64
 const INV: u64 = 0x89f3_fffc_fffc_fffd;
@@ -326,7 +340,8 @@ impl Fp {
         Fp(v)
     }
 
-    /// CPU version of the exponentiation operation. Necessary to prevent syscalls in unconstrained mode.
+    /// The exponentiation operation in software, for builds outside the zkVM.
+    #[cfg(not(target_os = "zkvm"))]
     pub(crate) fn cpu_pow_vartime(&self, by: &[u64; 6]) -> Self {
         let mut res = Self::one();
         for e in by.iter().rev() {
@@ -359,7 +374,8 @@ impl Fp {
     }
 
     #[inline]
-    /// CPU version of the square-root operation. Necessary to prevent syscalls in unconstrained mode.
+    /// The square-root operation in software, for builds outside the zkVM.
+    #[cfg(not(target_os = "zkvm"))]
     pub(crate) fn cpu_sqrt(&self) -> CtOption<Self> {
         // We use Shank's method, as p = 3 (mod 4). This means
         // we only need to exponentiate by (p+1)/4. This only
@@ -386,47 +402,69 @@ impl Fp {
                 return CtOption::new(Self::zero(), Choice::from(1u8));
             }
 
-            let nqr = Self::from_bytes(&{
-                let mut buf = [0; 48];
-                buf[47] = 2;
-                buf
-            })
-            .unwrap();
-
             // Use a hook to see if we can decompress with the syscall.
             pico_patch_libs::unconstrained! {
                 pico_patch_libs::io::write(pico_patch_libs::io::FD_BLS12_381_SQRT, &self.to_bytes());
             }
 
-            // The first byte is the status of the sqrt syscall.
-            let status = read_vec()[0];
-            // Assert the hook only writes back 48 bytes.
-            let byte_vec = read_vec().try_into().unwrap();
+            // The hook answers with a status, then a root.
+            let status = read_vec();
+            let root = read_vec();
 
-            match status {
-                0 => {
-                    let root = Fp::from_bytes(&byte_vec).unwrap();
-
-                    assert!(root * root == *self * nqr);
-
-                    CtOption::new(Fp::zero(), Choice::from(0u8))
-                }
-                _ => {
-                    let root = Fp::from_bytes(&byte_vec).unwrap();
-
-                    assert!(root * root == *self);
-
-                    CtOption::new(root, Choice::from(1u8))
-                }
-            }
+            self.sqrt_from_hint(&status, &root)
         }
 
         #[cfg(not(target_os = "zkvm"))]
         self.cpu_sqrt()
     }
 
+    /// The result of `sqrt` for an element that is not zero, from the square-root hook's answer:
+    /// a status of 1 and a root of `self`, or a status of 0 and a root of `self` times 2, which
+    /// is not a square and so shows that `self` has no root. The answer is the prover's to choose
+    /// and is trusted with neither claim: one that does not prove its claim panics.
+    #[cfg(any(target_os = "zkvm", test))]
+    fn sqrt_from_hint(&self, status: &[u8], root: &[u8]) -> CtOption<Self> {
+        let status: [u8; 1] = status
+            .try_into()
+            .expect("Invalid hint: the status of an Fp sqrt is one byte");
+        let root: &[u8; 48] = root
+            .try_into()
+            .expect("Invalid hint: an Fp element is 48 bytes");
+        let root = Fp::from_bytes(root).expect("Invalid hint: an Fp element is canonical");
+
+        match status[0] {
+            1 => {
+                assert!(root * root == *self, "Invalid hint: not a square root");
+
+                CtOption::new(root, Choice::from(1u8))
+            }
+            0 => {
+                let nqr = Self::from_bytes(&{
+                    let mut buf = [0; 48];
+                    buf[47] = 2;
+                    buf
+                })
+                .unwrap();
+
+                // A root that shows a non-square is never zero.
+                assert!(
+                    !bool::from(root.is_zero()),
+                    "Invalid hint: zero shows nothing"
+                );
+                assert!(
+                    root * root == *self * nqr,
+                    "Invalid hint: no proof that the element is not a square"
+                );
+
+                CtOption::new(Fp::zero(), Choice::from(0u8))
+            }
+            _ => panic!("Invalid hint: the status of an Fp sqrt is 0 or 1"),
+        }
+    }
+
     #[inline]
-    /// CPU version of the inversion operation. Necessary to prevent syscalls in unconstrained mode.
+    /// The inversion operation in software, for builds outside the zkVM.
+    #[cfg(not(target_os = "zkvm"))]
     pub(crate) fn cpu_invert(&self) -> CtOption<Self> {
         // Exponentiate by p - 2
         let inv = self.cpu_pow_vartime(&[
@@ -498,7 +536,8 @@ impl Fp {
     }
 
     #[inline]
-    /// CPU version of the addition operation. Necessary to prevent syscalls in unconstrained mode.
+    /// The addition operation in software, for builds outside the zkVM.
+    #[cfg(not(target_os = "zkvm"))]
     pub(crate) fn cpu_add(&self, rhs: &Fp) -> Fp {
         let (d0, carry) = adc(self.0[0], rhs.0[0], 0);
         let (d1, carry) = adc(self.0[1], rhs.0[1], carry);
@@ -527,7 +566,8 @@ impl Fp {
         }
     }
 
-    /// CPU version of the negation operation. Necessary to prevent syscalls in unconstrained mode.
+    /// The negation operation in software, for builds outside the zkVM.
+    #[cfg(not(target_os = "zkvm"))]
     pub(crate) fn cpu_neg(&self) -> Fp {
         let (d0, borrow) = sbb(MODULUS[0], self.0[0], 0);
         let (d1, borrow) = sbb(MODULUS[1], self.0[1], borrow);
@@ -594,7 +634,8 @@ impl Fp {
     }
 
     #[inline]
-    /// CPU version of the subtraction operation. Necessary to prevent syscalls in unconstrained mode.
+    /// The subtraction operation in software, for builds outside the zkVM.
+    #[cfg(not(target_os = "zkvm"))]
     pub(crate) fn cpu_sub(&self, rhs: &Fp) -> Fp {
         self.cpu_add(&rhs.cpu_neg())
     }
@@ -618,6 +659,7 @@ impl Fp {
     /// Implements Algorithm 2 from Patrick Longa's
     /// [ePrint 2022-367](https://eprint.iacr.org/2022/367) §3.
     #[inline]
+    #[cfg(not(target_os = "zkvm"))]
     pub(crate) fn sum_of_products_cpu<const T: usize>(a: [Fp; T], b: [Fp; T]) -> Fp {
         // For a single `a x b` multiplication, operand scanning (schoolbook) takes each
         // limb of `a` in turn, and multiplies it by all of the limbs of `b` to compute
@@ -765,7 +807,8 @@ impl Fp {
     }
 
     #[inline]
-    /// CPU version of the multiplication operation. Necessary to prevent syscalls in unconstrained mode.
+    /// The multiplication operation in software, for builds outside the zkVM.
+    #[cfg(not(target_os = "zkvm"))]
     pub(crate) fn cpu_mul(&self, rhs: &Fp) -> Fp {
         let (t0, carry) = mac(0, self.0[0], rhs.0[0], 0);
         let (t1, carry) = mac(0, self.0[0], rhs.0[1], carry);
@@ -865,7 +908,8 @@ impl Fp {
         self.mul_r_inv_internal();
     }
 
-    /// CPU version of the squaring operation. Necessary to prevent syscalls in unconstrained mode.
+    /// The squaring operation in software, for builds outside the zkVM.
+    #[cfg(not(target_os = "zkvm"))]
     pub(crate) fn cpu_square(&self) -> Self {
         let (t1, carry) = mac(0, self.0[0], self.0[1], 0);
         let (t2, carry) = mac(0, self.0[0], self.0[2], carry);
@@ -1278,4 +1322,120 @@ fn test_zeroize() {
     let mut a = Fp::one();
     a.zeroize();
     assert!(bool::from(a.is_zero()));
+}
+
+/// 5, as the square-root hook writes an element.
+#[cfg(test)]
+fn five() -> Fp {
+    let mut bytes = [0u8; 48];
+    bytes[47] = 5;
+    Fp::from_bytes(&bytes).unwrap()
+}
+
+#[test]
+fn test_sqrt_from_hint() {
+    let square = five().square();
+
+    // Either root is one.
+    assert_eq!(
+        square.sqrt_from_hint(&[1], &five().to_bytes()).unwrap(),
+        five()
+    );
+    assert_eq!(
+        square.sqrt_from_hint(&[1], &(-five()).to_bytes()).unwrap(),
+        -five()
+    );
+
+    // 2 is not a square, and 2 is a root of 2 times 2.
+    let two = Fp::one() + Fp::one();
+
+    assert!(bool::from(two.sqrt().is_none()));
+    assert!(bool::from(
+        two.sqrt_from_hint(&[0], &two.to_bytes()).is_none()
+    ));
+}
+
+#[test]
+#[should_panic(expected = "Invalid hint: not a square root")]
+fn test_sqrt_from_wrong_hint() {
+    let _ = five().square().sqrt_from_hint(&[1], &Fp::one().to_bytes());
+}
+
+/// 2 is a root of 2 times 2, not of 2.
+#[test]
+#[should_panic(expected = "Invalid hint: not a square root")]
+fn test_sqrt_from_hint_that_calls_a_non_square_a_square() {
+    let two = Fp::one() + Fp::one();
+
+    let _ = two.sqrt_from_hint(&[1], &two.to_bytes());
+}
+
+#[test]
+#[should_panic(expected = "Invalid hint: no proof that the element is not a square")]
+fn test_sqrt_from_hint_that_calls_a_square_a_non_square() {
+    let _ = five().square().sqrt_from_hint(&[0], &five().to_bytes());
+}
+
+#[test]
+#[should_panic(expected = "Invalid hint: zero shows nothing")]
+fn test_sqrt_from_zero_hint_that_calls_a_square_a_non_square() {
+    let _ = five().square().sqrt_from_hint(&[0], &[0; 48]);
+}
+
+/// Zero is a root of zero times anything.
+#[test]
+#[should_panic(expected = "Invalid hint: zero shows nothing")]
+fn test_sqrt_from_hint_that_calls_zero_a_non_square() {
+    let _ = Fp::zero().sqrt_from_hint(&[0], &[0; 48]);
+}
+
+// A true root with a status that is neither 0 nor 1.
+
+#[test]
+#[should_panic(expected = "Invalid hint: the status of an Fp sqrt is 0 or 1")]
+fn test_sqrt_from_hint_with_status_2() {
+    let _ = five().square().sqrt_from_hint(&[2], &five().to_bytes());
+}
+
+#[test]
+#[should_panic(expected = "Invalid hint: the status of an Fp sqrt is 0 or 1")]
+fn test_sqrt_from_hint_with_status_255() {
+    let _ = five().square().sqrt_from_hint(&[255], &five().to_bytes());
+}
+
+#[test]
+#[should_panic(expected = "Invalid hint: the status of an Fp sqrt is one byte")]
+fn test_sqrt_from_hint_without_status() {
+    let _ = five().square().sqrt_from_hint(&[], &five().to_bytes());
+}
+
+#[test]
+#[should_panic(expected = "Invalid hint: the status of an Fp sqrt is one byte")]
+fn test_sqrt_from_hint_with_two_status_bytes() {
+    let _ = five().square().sqrt_from_hint(&[1, 1], &five().to_bytes());
+}
+
+#[test]
+#[should_panic(expected = "Invalid hint: an Fp element is 48 bytes")]
+fn test_sqrt_from_short_hint() {
+    let _ = five()
+        .square()
+        .sqrt_from_hint(&[1], &five().to_bytes()[1..]);
+}
+
+#[test]
+#[should_panic(expected = "Invalid hint: an Fp element is 48 bytes")]
+fn test_sqrt_from_long_hint() {
+    let _ = five().square().sqrt_from_hint(&[1], &[0; 49]);
+}
+
+/// p + 5: a root of 25, not reduced.
+#[test]
+#[should_panic(expected = "Invalid hint: an Fp element is canonical")]
+fn test_sqrt_from_hint_with_root_not_reduced() {
+    let mut root = (-Fp::one()).to_bytes();
+    assert!(root[47] < 250);
+    root[47] += 6;
+
+    let _ = five().square().sqrt_from_hint(&[1], &root);
 }

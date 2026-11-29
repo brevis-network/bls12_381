@@ -10,7 +10,7 @@ use rand_core::RngCore;
 cfg_if! {
     if #[cfg(target_os = "zkvm")] {
         use pico_patch_libs::sys_bigint;
-        use pico_patch_libs::{io::{hint_slice, read_vec}, unconstrained};
+        use pico_patch_libs::{io::{read_vec, write, FD_FP_INV}, unconstrained};
     }
 }
 
@@ -95,6 +95,23 @@ const R_INV: [u64; 4] = [
     0x7204_078a_4f77_266a,
     0x1bbe_8693_3000_9d57,
 ];
+
+/// q, big-endian.
+#[cfg(any(target_os = "zkvm", test))]
+const MODULUS_BYTES: [u8; 32] = {
+    let mut bytes = [0u8; 32];
+    let mut i = 0;
+    while i < 4 {
+        let limb = MODULUS.0[3 - i].to_be_bytes();
+        let mut j = 0;
+        while j < 8 {
+            bytes[8 * i + j] = limb[j];
+            j += 1;
+        }
+        i += 1;
+    }
+    bytes
+};
 
 // The number of bits needed to represent the modulus.
 const MODULUS_BITS: u32 = 255;
@@ -340,7 +357,8 @@ impl Scalar {
     }
 
     #[inline]
-    /// CPU version of the square operation. Necessary to prevent syscalls in unconstrained mode.
+    /// The square operation in software, for builds outside the zkVM.
+    #[cfg(not(target_os = "zkvm"))]
     fn cpu_square(&self) -> Scalar {
         let (r1, carry) = mac(0, self.0[0], self.0[1], 0);
         let (r2, carry) = mac(0, self.0[0], self.0[2], carry);
@@ -420,9 +438,9 @@ impl Scalar {
         res
     }
 
-    /// Computes the multiplicative inverse of this element,
+    /// Computes the multiplicative inverse of this element in software,
     /// failing if the element is zero.
-    /// CPU version of the invert operation. Necessary to prevent syscalls in unconstrained mode.
+    #[cfg(not(target_os = "zkvm"))]
     fn cpu_invert(&self) -> CtOption<Self> {
         #[inline(always)]
         fn square_assign_multi(n: &mut Scalar, num_times: usize) {
@@ -520,32 +538,48 @@ impl Scalar {
         CtOption::new(t0, !self.ct_eq(&Self::zero()))
     }
 
+    /// The request for the host's field-inverse hook: the length of an element, then this
+    /// element and the modulus, each big-endian. It issues no syscall of its own: inside an
+    /// unconstrained block only the write that sends the request is allowed.
+    #[cfg(any(target_os = "zkvm", test))]
+    fn inverse_hook_request(&self) -> [u8; 4 + 2 * 32] {
+        let mut request = [0u8; 4 + 2 * 32];
+        request[..4].copy_from_slice(&32u32.to_be_bytes());
+        request[4..4 + 32].copy_from_slice(&self.to_bytes());
+        request[4..4 + 32].reverse();
+        request[4 + 32..].copy_from_slice(&MODULUS_BYTES);
+        request
+    }
+
+    /// The inverse of a scalar that is not zero, from the field-inverse hook's answer: 32
+    /// big-endian bytes of a canonical scalar. The answer is the prover's to choose, its length
+    /// too. Such a scalar has an inverse, so an answer that is not it is a wrong hint, and panics.
+    #[cfg(any(target_os = "zkvm", test))]
+    fn inverse_from_hint(&self, hint: &[u8]) -> Scalar {
+        let mut hint: [u8; 32] = hint.try_into().expect("Invalid hint: a scalar is 32 bytes");
+        hint.reverse();
+        let inverse = Scalar::from_bytes(&hint).expect("Invalid hint: a scalar is canonical");
+
+        assert!(
+            self * inverse == Scalar::one(),
+            "Invalid hint: Scalar invert"
+        );
+
+        inverse
+    }
+
     pub fn invert(&self) -> CtOption<Self> {
         #[cfg(target_os = "zkvm")]
         {
             if self.is_zero().into() {
                 return CtOption::new(Self::zero(), Choice::from(0u8));
             }
+            // The host computes the inverse; the block only builds the request.
             unconstrained! {
-                let mut buf = [0u8; 32];
-                self.cpu_invert().map(|inv| {
-                    buf[0..32].copy_from_slice(&inv.to_bytes());
-                });
-                hint_slice(&buf);
+                write(FD_FP_INV, &self.inverse_hook_request());
             }
-            let byte_vec = read_vec();
 
-            // Safety:
-            //
-            // - The byte_vec is guaranteed to be 32 bytes long because we just pushed it,
-            // and the executor always pushes to the front of the input buffer.
-            //
-            // `from_scalar` just clones the bytes before byte_vec is dropped.
-            let bytes = unsafe { &*(byte_vec.as_ptr() as *const [u8; 32]) };
-            let inv = Scalar::from_bytes(bytes).unwrap();
-
-            assert!(self * &inv == Scalar::one(), "Invalid hint: Scalar invert");
-            return CtOption::new(inv, Choice::from(1u8));
+            return CtOption::new(self.inverse_from_hint(&read_vec()), Choice::from(1u8));
         }
         #[cfg(not(target_os = "zkvm"))]
         {
@@ -636,7 +670,8 @@ impl Scalar {
         }
     }
 
-    /// CPU version of the multiplication operation. Necessary to prevent syscalls in unconstrained mode.
+    /// The multiplication operation in software, for builds outside the zkVM.
+    #[cfg(not(target_os = "zkvm"))]
     fn cpu_mul(&self, rhs: &Self) -> Self {
         // Schoolbook multiplication
 
@@ -1308,6 +1343,83 @@ fn test_inversion() {
 
         tmp.add_assign(&R2);
     }
+}
+
+#[test]
+fn test_inverse_hook_request() {
+    let request = Scalar::from(0x0102_0304u64).inverse_hook_request();
+
+    // q - 1, then q.
+    let mut modulus = (-Scalar::one()).to_bytes();
+    modulus.reverse();
+    modulus[31] += 1;
+
+    assert_eq!(request[..4], [0, 0, 0, 32]);
+    assert_eq!(request[4..32], [0; 28]);
+    assert_eq!(request[32..36], [1, 2, 3, 4]);
+    assert_eq!(request[36..], modulus);
+}
+
+/// A scalar's little-endian bytes as `inverse_from_hint` takes them: big-endian, as the
+/// field-inverse hook answers.
+#[cfg(test)]
+fn inverse_hint(mut bytes: [u8; 32]) -> [u8; 32] {
+    bytes.reverse();
+    bytes
+}
+
+#[test]
+fn test_inverse_from_hint() {
+    for a in [Scalar::one(), Scalar::from(0x0102_0304u64), -Scalar::one()] {
+        let inv = a.invert().unwrap();
+
+        assert_eq!(a.inverse_from_hint(&inverse_hint(inv.to_bytes())), inv);
+    }
+}
+
+#[test]
+#[should_panic(expected = "Invalid hint: Scalar invert")]
+fn test_inverse_from_wrong_hint() {
+    let a = Scalar::from(0x0102_0304u64);
+
+    a.inverse_from_hint(&inverse_hint(a.to_bytes()));
+}
+
+#[test]
+#[should_panic(expected = "Invalid hint: Scalar invert")]
+fn test_inverse_from_zero_hint() {
+    Scalar::from(5).inverse_from_hint(&[0; 32]);
+}
+
+#[test]
+#[should_panic(expected = "Invalid hint: a scalar is 32 bytes")]
+fn test_inverse_from_short_hint() {
+    Scalar::one().inverse_from_hint(&[0; 31]);
+}
+
+#[test]
+#[should_panic(expected = "Invalid hint: a scalar is 32 bytes")]
+fn test_inverse_from_long_hint() {
+    Scalar::one().inverse_from_hint(&[0; 33]);
+}
+
+/// The inverse plus the modulus: the same residue, not reduced.
+#[test]
+#[should_panic(expected = "Invalid hint: a scalar is canonical")]
+fn test_inverse_from_hint_that_is_not_reduced() {
+    let a = Scalar::from(5);
+    let mut modulus = (-Scalar::one()).to_bytes();
+    modulus[0] += 1;
+    let mut sum = a.invert().unwrap().to_bytes();
+    let mut carry = 0;
+    for (byte, m) in sum.iter_mut().zip(modulus) {
+        let wide = u16::from(*byte) + u16::from(m) + carry;
+        *byte = wide as u8;
+        carry = wide >> 8;
+    }
+    assert_eq!(carry, 0);
+
+    a.inverse_from_hint(&inverse_hint(sum));
 }
 
 #[test]

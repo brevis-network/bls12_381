@@ -10,7 +10,7 @@ use crate::fp::Fp;
 #[cfg(target_os = "zkvm")]
 use {
     pico_patch_libs::{
-        io::{hint_slice, read_vec},
+        io::{read_vec, write, FD_FP2_INV, FD_FP2_SQRT},
         unconstrained,
     },
     pico_patch_libs::{
@@ -271,7 +271,8 @@ impl Fp2 {
         self.mul_r_inv_internal();
     }
 
-    /// CPU implementation of squaring. Necessary to prevent syscalls in unconstrained mode.
+    /// The squaring operation in software, for builds outside the zkVM.
+    #[cfg(not(target_os = "zkvm"))]
     pub(crate) fn cpu_square(&self) -> Fp2 {
         // Complex squaring:
         //
@@ -322,7 +323,8 @@ impl Fp2 {
         self.mul_r_inv_internal();
     }
 
-    /// CPU version of the multiplication operation. Necessary to prevent syscalls in unconstrained mode.
+    /// The multiplication operation in software, for builds outside the zkVM.
+    #[cfg(not(target_os = "zkvm"))]
     pub(crate) fn cpu_mul(&self, rhs: &Fp2) -> Fp2 {
         // F_{p^2} x F_{p^2} multiplication implemented with operand scanning (schoolbook)
         // computes the result as:
@@ -387,7 +389,8 @@ impl Fp2 {
         }
     }
 
-    /// CPU version of the addition operation. Necessary to prevent syscalls in unconstrained mode.
+    /// The addition operation in software, for builds outside the zkVM.
+    #[cfg(not(target_os = "zkvm"))]
     pub(crate) fn cpu_add(&self, rhs: &Fp2) -> Fp2 {
         Fp2 {
             c0: self.c0.cpu_add(&rhs.c0),
@@ -425,7 +428,8 @@ impl Fp2 {
         }
     }
 
-    /// CPU version of the subtraction operation. Necessary to prevent syscalls in unconstrained mode.
+    /// The subtraction operation in software, for builds outside the zkVM.
+    #[cfg(not(target_os = "zkvm"))]
     #[allow(dead_code)]
     pub(crate) fn cpu_sub(&self, rhs: &Fp2) -> Fp2 {
         Fp2 {
@@ -452,7 +456,8 @@ impl Fp2 {
         }
     }
 
-    /// CPU version of the negation operation. Necessary to prevent syscalls in unconstrained mode.
+    /// The negation operation in software, for builds outside the zkVM.
+    #[cfg(not(target_os = "zkvm"))]
     pub(crate) fn cpu_neg(&self) -> Fp2 {
         Fp2 {
             c0: self.c0.cpu_neg(),
@@ -475,7 +480,9 @@ impl Fp2 {
         }
     }
 
-    /// CPU version of the square root operation. Necessary to prevent syscalls in unconstrained mode.
+    /// Computes a square root of this element in software, returning None in the case that
+    /// this element is not a square.
+    #[cfg(not(target_os = "zkvm"))]
     pub(crate) fn cpu_sqrt(&self) -> CtOption<Self> {
         // Algorithm 9, https://eprint.iacr.org/2012/685.pdf
         // with constant time modifications.
@@ -538,70 +545,17 @@ impl Fp2 {
                 return CtOption::new(Fp2::zero(), Choice::from(1u8));
             }
 
-            // { c0: 1, c1: 1 }
-            let nqr = Self {
-                c0: Fp::from_raw_unchecked([
-                    8505329371266088957,
-                    17002214543764226050,
-                    6865905132761471162,
-                    8632934651105793861,
-                    6631298214892334189,
-                    1582556514881692819,
-                ]),
-                c1: Fp::from_raw_unchecked([
-                    8505329371266088957,
-                    17002214543764226050,
-                    6865905132761471162,
-                    8632934651105793861,
-                    6631298214892334189,
-                    1582556514881692819,
-                ]),
-            };
-
-            // Try to compute the square root of the element
-            //
-            // or we hint in sqrt(nqr * self)
+            // The host computes the root; the block only builds the request. The host gives the
+            // root this crate computes in software, and either root passes the check.
             unconstrained! {
-               let mut buf = [0u8; 97];
-
-               if let Some(root) = self.cpu_sqrt().into_option() {
-                   let bytes = root.to_bytes();
-                   buf[..96].copy_from_slice(&bytes);
-                   buf[96] = 1;
-               } else {
-                    let has_root = self.cpu_mul(&nqr);
-                    let root = has_root.cpu_sqrt().unwrap();
-
-                    buf[..96].copy_from_slice(&root.to_bytes());
-                    buf[96] = 0;
-                }
-
-                hint_slice(&buf);
+                write(FD_FP2_SQRT, &self.sqrt_hook_request());
             }
 
-            let byte_vec = read_vec();
-            let status = byte_vec[96];
+            // The hook answers with a status, then a root.
+            let status = read_vec();
+            let root = read_vec();
 
-            // Safety:
-            // - the length of the byte_vec is guaranteed to be 97, since we just pushed it.
-            // - the executor pushes to the front.
-            // - the ref is only cloned from before byte_vec is dropped.
-            let bytes = unsafe { &*(byte_vec.as_ptr() as *const [u8; 96]) };
-
-            match status {
-                0 => {
-                    let root = Fp2::from_bytes(&bytes[0..96].try_into().unwrap()).unwrap();
-                    let has_root = self * nqr;
-
-                    assert_eq!(root * root, has_root);
-
-                    CtOption::new(Self::zero(), Choice::from(0u8))
-                }
-                _ => {
-                    let root = Fp2::from_bytes(&bytes[0..96].try_into().unwrap()).unwrap();
-                    CtOption::new(root, (root * root).ct_eq(self))
-                }
-            }
+            self.sqrt_from_hint(&status, &root)
         }
 
         #[cfg(not(target_os = "zkvm"))]
@@ -610,10 +564,95 @@ impl Fp2 {
         }
     }
 
+    /// The request both `Fp2` hooks start with: the length of a coefficient, then `c0`, `c1`
+    /// and `p`, each big-endian. It issues no syscall of its own: inside an unconstrained block
+    /// only the write that sends the request is allowed.
+    #[cfg(any(target_os = "zkvm", test))]
+    fn hook_request(&self) -> [u8; 4 + 3 * 48] {
+        let mut request = [0u8; 4 + 3 * 48];
+        request[..4].copy_from_slice(&48u32.to_be_bytes());
+        request[4..4 + 2 * 48].copy_from_slice(&self.to_bytes());
+        request[4 + 2 * 48..].copy_from_slice(&crate::fp::MODULUS_BYTES);
+        request
+    }
+
+    /// The square-root hook's request: [`Self::hook_request`], then [`Self::non_residue`], the
+    /// non-square the hook is to answer with when the element has no root.
+    #[cfg(any(target_os = "zkvm", test))]
+    fn sqrt_hook_request(&self) -> [u8; 4 + 5 * 48] {
+        let mut request = [0u8; 4 + 5 * 48];
+        request[..4 + 3 * 48].copy_from_slice(&self.hook_request());
+        request[4 + 3 * 48..].copy_from_slice(&Self::non_residue().to_bytes());
+        request
+    }
+
+    /// The element a hint gives: `c0 || c1`, each big-endian and canonical.
+    #[cfg(any(target_os = "zkvm", test))]
+    fn from_hint(hint: &[u8]) -> Fp2 {
+        let hint: &[u8; 96] = hint
+            .try_into()
+            .expect("Invalid hint: an Fp2 element is 96 bytes");
+        let coefficient = |bytes: &[u8]| {
+            Fp::from_bytes(bytes.try_into().unwrap())
+                .expect("Invalid hint: an Fp2 coefficient is canonical")
+        };
+
+        Fp2 {
+            c0: coefficient(&hint[..48]),
+            c1: coefficient(&hint[48..]),
+        }
+    }
+
+    /// The result of `sqrt` for an element that is not zero, from the square-root hook's answer:
+    /// a status of 1 and a root of `self`, or a status of 0 and a root of `self` times
+    /// [`Self::non_residue`], which is not a square and so shows that `self` has no root. The
+    /// answer is the prover's to choose and is trusted with neither claim: one that does not
+    /// prove its claim panics.
+    #[cfg(any(target_os = "zkvm", test))]
+    fn sqrt_from_hint(&self, status: &[u8], root: &[u8]) -> CtOption<Self> {
+        let status: [u8; 1] = status
+            .try_into()
+            .expect("Invalid hint: the status of an Fp2 sqrt is one byte");
+        let root = Self::from_hint(root);
+
+        match status[0] {
+            1 => {
+                assert!(root * root == *self, "Invalid hint: not a square root");
+
+                CtOption::new(root, Choice::from(1u8))
+            }
+            0 => {
+                // A root that shows a non-square is never zero.
+                assert!(
+                    !bool::from(root.is_zero()),
+                    "Invalid hint: zero shows nothing"
+                );
+                assert!(
+                    root * root == self * Self::non_residue(),
+                    "Invalid hint: no proof that the element is not a square"
+                );
+
+                CtOption::new(Fp2::zero(), Choice::from(0u8))
+            }
+            _ => panic!("Invalid hint: the status of an Fp2 sqrt is 0 or 1"),
+        }
+    }
+
+    /// The inverse of an element that is not zero, from the inverse hook's answer. Such an
+    /// element has an inverse, so an answer that is not it is a wrong hint, and panics.
+    #[cfg(any(target_os = "zkvm", test))]
+    fn inverse_from_hint(&self, inverse: &[u8]) -> Fp2 {
+        let inverse = Self::from_hint(inverse);
+
+        assert!(self * inverse == Fp2::one(), "Invalid hint: Fp2 invert");
+
+        inverse
+    }
+
     /// Computes the multiplicative inverse of this field
-    /// element, returning None in the case that this element
-    /// is zero.
-    /// CPU version of the inversion operation. Necessary to prevent syscalls in unconstrained mode.
+    /// element in software, returning None in the case that
+    /// this element is zero.
+    #[cfg(not(target_os = "zkvm"))]
     pub(crate) fn cpu_invert(&self) -> CtOption<Self> {
         // We wish to find the multiplicative inverse of a nonzero
         // element a + bu in Fp2. We leverage an identity
@@ -644,33 +683,19 @@ impl Fp2 {
 
         #[cfg(target_os = "zkvm")]
         {
+            // The host computes the inverse; the block only builds the request.
             unconstrained! {
-                // The element was previously checked to be non-zero
-                if let Some(inv) = self.cpu_invert().into_option() {
-                    let bytes = inv.to_bytes();
-
-                    hint_slice(&bytes);
-                } else {
-                    unreachable!();
-                }
+                write(FD_FP2_INV, &self.hook_request());
             }
 
-            let byte_vec = read_vec();
-
-            // Safety:
-            // - the length of the byte_vec is guaranteed to be 48, since we just pushed it.
-            // - the executor pushes to the front.
-            // - the ref is only cloned from before byte_vec is dropped.
-            let bytes = unsafe { &*(byte_vec.as_ptr() as *const [u8; 96]) };
-            let inv = Fp2::from_bytes(bytes).unwrap();
-
-            CtOption::new(inv, (self * inv).ct_eq(&Fp2::one()))
+            CtOption::new(self.inverse_from_hint(&read_vec()), Choice::from(1u8))
         }
 
         #[cfg(not(target_os = "zkvm"))]
         self.cpu_invert()
     }
 
+    #[cfg(not(target_os = "zkvm"))]
     fn pow_vartime_constrained(&self, by: &[u64; 6]) -> Self {
         let mut res = Self::one();
         for e in by.iter().rev() {
@@ -1278,6 +1303,7 @@ fn test_fp2_nqr() {
     println!("c0: {:?}", nqr.c0.0);
     println!("c1: {:?}", nqr.c1.0);
 
+    assert_eq!(nqr, Fp2::non_residue());
     assert!(bool::from(nqr.sqrt().is_none()));
 
     for _ in 0..100 {
@@ -1300,4 +1326,360 @@ fn test_zeroize() {
     let mut a = Fp2::one();
     a.zeroize();
     assert!(bool::from(a.is_zero()));
+}
+
+/// 3 + 5u, which is not a square.
+#[cfg(test)]
+fn three_plus_five_u() -> Fp2 {
+    let small = |x: u8| {
+        let mut bytes = [0u8; 48];
+        bytes[47] = x;
+        Fp::from_bytes(&bytes).unwrap()
+    };
+
+    Fp2 {
+        c0: small(3),
+        c1: small(5),
+    }
+}
+
+/// Adds p to a coefficient: the same residue, not reduced.
+#[cfg(test)]
+fn add_modulus(coefficient: &mut [u8]) {
+    let mut p = (-Fp::one()).to_bytes();
+    p[47] += 1;
+    let mut carry = 0;
+    for (byte, p) in coefficient.iter_mut().zip(p).rev() {
+        let sum = u16::from(*byte) + u16::from(p) + carry;
+        *byte = sum as u8;
+        carry = sum >> 8;
+    }
+    assert_eq!(carry, 0);
+}
+
+#[test]
+fn test_hook_requests() {
+    let request = three_plus_five_u().hook_request();
+
+    // p - 1, then p.
+    let mut modulus = (-Fp::one()).to_bytes();
+    modulus[47] += 1;
+
+    assert_eq!(request[..4], [0, 0, 0, 48]);
+    assert_eq!(request[4..51], [0; 47]);
+    assert_eq!(request[51], 3);
+    assert_eq!(request[52..99], [0; 47]);
+    assert_eq!(request[99], 5);
+    assert_eq!(request[100..], modulus);
+
+    let sqrt_request = three_plus_five_u().sqrt_hook_request();
+
+    // The same, then 1 + u.
+    assert_eq!(sqrt_request[..148], request);
+    assert_eq!(sqrt_request[148..195], [0; 47]);
+    assert_eq!(sqrt_request[195], 1);
+    assert_eq!(sqrt_request[196..243], [0; 47]);
+    assert_eq!(sqrt_request[243], 1);
+}
+
+/// The host's hook is tested to give these roots, in `pico-vm`'s `hook::tests`. They are the
+/// roots this crate computes in software, so `sqrt` returns the same value on either path.
+#[test]
+fn test_sqrt_gives_the_roots_the_hook_gives() {
+    let u = Fp2 {
+        c0: Fp::zero(),
+        c1: Fp::one(),
+    };
+
+    assert_eq!(
+        three_plus_five_u().square().sqrt().unwrap(),
+        three_plus_five_u()
+    );
+    assert_eq!(Fp2::one().sqrt().unwrap(), -Fp2::one());
+    assert_eq!((-Fp2::one()).sqrt().unwrap(), -u);
+}
+
+#[test]
+fn test_inverse_from_hint() {
+    for a in [Fp2::one(), three_plus_five_u(), Fp2::non_residue().square()] {
+        let inv = a.invert().unwrap();
+
+        assert_eq!(a.inverse_from_hint(&inv.to_bytes()), inv);
+    }
+}
+
+#[test]
+#[should_panic(expected = "Invalid hint: Fp2 invert")]
+fn test_inverse_from_wrong_hint() {
+    let a = three_plus_five_u();
+
+    a.inverse_from_hint(&a.to_bytes());
+}
+
+/// Zero is the inverse of nothing.
+#[test]
+#[should_panic(expected = "Invalid hint: Fp2 invert")]
+fn test_inverse_from_zero_hint() {
+    three_plus_five_u().inverse_from_hint(&[0; 96]);
+}
+
+/// The product with this hint is 1 + u: right in c0, wrong in c1.
+#[test]
+#[should_panic(expected = "Invalid hint: Fp2 invert")]
+fn test_inverse_from_hint_right_in_c0_only() {
+    let a = three_plus_five_u();
+    let hint = a.invert().unwrap() * Fp2::non_residue();
+    assert_eq!((a * hint).c0, Fp::one());
+
+    a.inverse_from_hint(&hint.to_bytes());
+}
+
+#[test]
+#[should_panic(expected = "Invalid hint: an Fp2 element is 96 bytes")]
+fn test_inverse_from_short_hint() {
+    three_plus_five_u().inverse_from_hint(&[0; 95]);
+}
+
+#[test]
+#[should_panic(expected = "Invalid hint: an Fp2 element is 96 bytes")]
+fn test_inverse_from_long_hint() {
+    three_plus_five_u().inverse_from_hint(&[0; 97]);
+}
+
+#[test]
+#[should_panic(expected = "Invalid hint: an Fp2 coefficient is canonical")]
+fn test_inverse_from_hint_with_c0_not_reduced() {
+    let a = three_plus_five_u();
+    let mut hint = a.invert().unwrap().to_bytes();
+    add_modulus(&mut hint[..48]);
+
+    a.inverse_from_hint(&hint);
+}
+
+#[test]
+#[should_panic(expected = "Invalid hint: an Fp2 coefficient is canonical")]
+fn test_inverse_from_hint_with_c1_not_reduced() {
+    let a = three_plus_five_u();
+    let mut hint = a.invert().unwrap().to_bytes();
+    add_modulus(&mut hint[48..]);
+
+    a.inverse_from_hint(&hint);
+}
+
+#[test]
+fn test_sqrt_from_hint() {
+    assert!(bool::from(Fp2::non_residue().sqrt().is_none()));
+    assert!(bool::from(three_plus_five_u().sqrt().is_none()));
+
+    let square = three_plus_five_u().square();
+    let root = square.sqrt().unwrap();
+
+    assert_eq!(square.sqrt_from_hint(&[1], &root.to_bytes()).unwrap(), root);
+    // The other root is as good a hint.
+    assert_eq!(
+        square.sqrt_from_hint(&[1], &(-root).to_bytes()).unwrap(),
+        -root
+    );
+
+    let non_square = three_plus_five_u();
+    let root = (non_square * Fp2::non_residue()).sqrt().unwrap();
+
+    assert!(bool::from(
+        non_square.sqrt_from_hint(&[0], &root.to_bytes()).is_none()
+    ));
+}
+
+/// Every element that is not zero has a hint for exactly one of the two claims, and an inverse.
+#[test]
+fn test_hints_agree_with_sqrt_and_invert() {
+    use rand_core::SeedableRng;
+
+    let mut rng = rand_xorshift::XorShiftRng::from_seed([3; 16]);
+    let (mut squares, mut non_squares) = (0, 0);
+    for i in 0..200 {
+        let mut a = Fp2::random(&mut rng);
+        match i % 4 {
+            1 => a.c1 = Fp::zero(),
+            2 => a.c0 = Fp::zero(),
+            _ => {}
+        }
+
+        match Option::<Fp2>::from(a.sqrt()) {
+            Some(root) => {
+                squares += 1;
+                for root in [root, -root] {
+                    assert_eq!(a.sqrt_from_hint(&[1], &root.to_bytes()).unwrap(), root);
+                }
+            }
+            None => {
+                non_squares += 1;
+                let root = (a * Fp2::non_residue()).sqrt().unwrap();
+                for root in [root, -root] {
+                    assert!(bool::from(
+                        a.sqrt_from_hint(&[0], &root.to_bytes()).is_none()
+                    ));
+                }
+            }
+        }
+
+        let inv = a.invert().unwrap();
+        assert_eq!(a.inverse_from_hint(&inv.to_bytes()), inv);
+    }
+    // An element with a coefficient of zero is a square, so the squares are the larger part.
+    assert!(squares > 100 && non_squares > 30, "{squares} {non_squares}");
+}
+
+#[test]
+#[should_panic(expected = "Invalid hint: not a square root")]
+fn test_sqrt_from_wrong_hint() {
+    let square = three_plus_five_u().square();
+
+    let _ = square.sqrt_from_hint(&[1], &Fp2::one().to_bytes());
+}
+
+/// The conjugate of a root squares to the conjugate of the element: right in c0, wrong in c1.
+#[test]
+#[should_panic(expected = "Invalid hint: not a square root")]
+fn test_sqrt_from_hint_right_in_c0_only() {
+    let square = three_plus_five_u().square();
+    let root = square.sqrt().unwrap().conjugate();
+    assert_eq!(root.square().c0, square.c0);
+
+    let _ = square.sqrt_from_hint(&[1], &root.to_bytes());
+}
+
+/// A non-square has no root to hint, and the root that shows it is a non-square is not one.
+#[test]
+#[should_panic(expected = "Invalid hint: not a square root")]
+fn test_sqrt_from_hint_that_calls_a_non_square_a_square() {
+    let non_square = three_plus_five_u();
+    let root = (non_square * Fp2::non_residue()).sqrt().unwrap();
+
+    let _ = non_square.sqrt_from_hint(&[1], &root.to_bytes());
+}
+
+/// The root of a square does not show a non-square.
+#[test]
+#[should_panic(expected = "Invalid hint: no proof that the element is not a square")]
+fn test_sqrt_from_hint_that_calls_a_square_a_non_square() {
+    let square = three_plus_five_u().square();
+    let root = square.sqrt().unwrap();
+
+    let _ = square.sqrt_from_hint(&[0], &root.to_bytes());
+}
+
+/// The conjugate of the root that shows a non-square: its square is right in c0, wrong in c1.
+#[test]
+#[should_panic(expected = "Invalid hint: no proof that the element is not a square")]
+fn test_sqrt_from_non_square_hint_right_in_c0_only() {
+    let non_square = three_plus_five_u();
+    let shown = non_square * Fp2::non_residue();
+    let root = shown.sqrt().unwrap().conjugate();
+    assert_eq!(root.square().c0, shown.c0);
+
+    let _ = non_square.sqrt_from_hint(&[0], &root.to_bytes());
+}
+
+#[test]
+#[should_panic(expected = "Invalid hint: zero shows nothing")]
+fn test_sqrt_from_zero_hint_that_calls_a_square_a_non_square() {
+    let square = three_plus_five_u().square();
+
+    let _ = square.sqrt_from_hint(&[0], &Fp2::zero().to_bytes());
+}
+
+#[test]
+#[should_panic(expected = "Invalid hint: zero shows nothing")]
+fn test_sqrt_from_hint_that_calls_zero_a_non_square() {
+    let _ = Fp2::zero().sqrt_from_hint(&[0], &Fp2::zero().to_bytes());
+}
+
+/// Zero with the limbs of p, which the field's own arithmetic never gives.
+#[cfg(test)]
+fn zero_not_reduced() -> Fp2 {
+    let zero = Fp2 {
+        c0: Fp::from_raw_unchecked(crate::fp::MODULUS),
+        c1: Fp::zero(),
+    };
+    assert!(!bool::from(zero.is_zero()));
+    zero
+}
+
+/// Zero is a root of zero times anything, whatever the limbs that stand for that zero.
+#[test]
+#[should_panic(expected = "Invalid hint: zero shows nothing")]
+fn test_sqrt_from_hint_that_calls_a_zero_not_reduced_a_non_square() {
+    let _ = zero_not_reduced().sqrt_from_hint(&[0], &Fp2::zero().to_bytes());
+}
+
+#[test]
+#[should_panic(expected = "Invalid hint: not a square root")]
+fn test_sqrt_from_hint_for_a_zero_not_reduced() {
+    let _ = zero_not_reduced().sqrt_from_hint(&[1], &Fp2::zero().to_bytes());
+}
+
+#[test]
+#[should_panic(expected = "Invalid hint: Fp2 invert")]
+fn test_inverse_from_hint_for_a_zero_not_reduced() {
+    zero_not_reduced().inverse_from_hint(&Fp2::one().to_bytes());
+}
+
+// A true root with a status that is neither 0 nor 1.
+
+#[test]
+#[should_panic(expected = "Invalid hint: the status of an Fp2 sqrt is 0 or 1")]
+fn test_sqrt_from_hint_with_status_2() {
+    let square = three_plus_five_u().square();
+    let root = square.sqrt().unwrap();
+
+    let _ = square.sqrt_from_hint(&[2], &root.to_bytes());
+}
+
+#[test]
+#[should_panic(expected = "Invalid hint: the status of an Fp2 sqrt is 0 or 1")]
+fn test_sqrt_from_hint_with_status_255() {
+    let square = three_plus_five_u().square();
+    let root = square.sqrt().unwrap();
+
+    let _ = square.sqrt_from_hint(&[255], &root.to_bytes());
+}
+
+#[test]
+#[should_panic(expected = "Invalid hint: the status of an Fp2 sqrt is one byte")]
+fn test_sqrt_from_hint_without_status() {
+    let square = three_plus_five_u().square();
+    let root = square.sqrt().unwrap();
+
+    let _ = square.sqrt_from_hint(&[], &root.to_bytes());
+}
+
+#[test]
+#[should_panic(expected = "Invalid hint: the status of an Fp2 sqrt is one byte")]
+fn test_sqrt_from_hint_with_two_status_bytes() {
+    let square = three_plus_five_u().square();
+    let root = square.sqrt().unwrap();
+
+    let _ = square.sqrt_from_hint(&[1, 1], &root.to_bytes());
+}
+
+#[test]
+#[should_panic(expected = "Invalid hint: an Fp2 element is 96 bytes")]
+fn test_sqrt_from_short_hint() {
+    let _ = three_plus_five_u().square().sqrt_from_hint(&[1], &[1; 95]);
+}
+
+#[test]
+#[should_panic(expected = "Invalid hint: an Fp2 element is 96 bytes")]
+fn test_sqrt_from_long_hint() {
+    let _ = three_plus_five_u().square().sqrt_from_hint(&[1], &[1; 97]);
+}
+
+#[test]
+#[should_panic(expected = "Invalid hint: an Fp2 coefficient is canonical")]
+fn test_sqrt_from_hint_with_root_not_reduced() {
+    let square = three_plus_five_u().square();
+    let mut root = square.sqrt().unwrap().to_bytes();
+    add_modulus(&mut root[..48]);
+
+    let _ = square.sqrt_from_hint(&[1], &root);
 }

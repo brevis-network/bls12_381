@@ -510,6 +510,28 @@ impl G2Affine {
         // y^2 - x^3 ?= 4(u + 1)
         (self.y.square() - (self.x.square() * self.x)).ct_eq(&B) | self.infinity
     }
+
+    /// Adds two affine points together.
+    /// This function assumes that both values are on the curve; they need not be in the subgroup.
+    /// In the zkvm context, this is accelerated with precompiles. In regular rust, this entails
+    /// converting one of the points to projective coordinates and then converting the output back.
+    pub fn add_affine(&self, rhs: &Self) -> Self {
+        if self.is_identity().into() {
+            return *rhs;
+        } else if rhs.is_identity().into() {
+            return *self;
+        }
+
+        cfg_if::cfg_if! {
+            if #[cfg(target_os = "zkvm")] {
+                crate::g2_mul::add_on_precompiles(self, rhs)
+            } else {
+                let proj = G2Projective::from(rhs);
+                let res = proj + self;
+                G2Affine::from(res)
+            }
+        }
+    }
 }
 
 /// This is an element of $\mathbb{G}_2$ represented in the projective coordinate space.

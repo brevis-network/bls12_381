@@ -11,13 +11,10 @@ use crate::g2::G2Affine;
 #[cfg(target_os = "zkvm")]
 use crate::g2_mul::{fp_to_canonical, neg_canonical};
 #[cfg(target_os = "zkvm")]
-use pico_patch_libs::{syscall_bls12381_add, syscall_bls12381_double};
-
-#[cfg(target_os = "zkvm")]
-extern "C" {
-    fn syscall_bls12381_g2_add(p: *mut [u64; 24], q: *const [u64; 24]);
-    fn syscall_bls12381_g2_double(p: *mut [u64; 24]);
-}
+use pico_patch_libs::{
+    syscall_bls12381_add, syscall_bls12381_double, syscall_bls12381_g2_add,
+    syscall_bls12381_g2_double,
+};
 
 /// Whether `endomorphism(p) = -[x^2] p`, as [`G1Affine::is_torsion_free`] checks it: with `x^2 =
 /// |x|^2`, that is `[|x|]([|x|] p) = (beta * p.x, -p.y)`. Canonical limbs compare as field
