@@ -31,11 +31,9 @@ hex = { version = "0.4", optional = true, default-features = false, features = [
 
 [target.'cfg(target_os = "zkvm")'.dependencies]
 # This crate follows pico's dev branch at a pinned commit. To pick up a change in pico-patch-libs,
-# move this rev; pico then moves its pin of this crate. docs/patched-crates.md in pico has the
-# steps and the checks.
+# move this rev and the lockfile; pico then moves its pin of this crate. docs/patched-crates.md in
+# pico has the steps and the checks.
 pico-patch-libs = { git = "https://github.com/brevis-network/pico", rev = "a56d10852397deeac2d1cb2d8a93448c3e351d8d" }
-# local debug
-# pico-patch-libs = { path = "../../brevis-vm/sdk/patch-libs" }
 
 [dev-dependencies]
 csv = ">= 1.0, < 1.2" # csv 1.2 has MSRV 1.60
