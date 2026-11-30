@@ -17,8 +17,12 @@ use {
 };
 
 // The internal representation of this type is six 64-bit unsigned
-// integers in little-endian order. `Fp` values are always in
-// Montgomery form; i.e., Scalar(a) = aR mod p, with R = 2^384.
+// integers in little-endian order. Outside the zkVM, `Fp` values are in
+// Montgomery form; i.e., Fp(a) = aR mod p, with R = 2^384. Inside the zkVM
+// they are the canonical value a itself, below p: the field precompiles
+// multiply plainly, so a product takes one call, where Montgomery form
+// would need a second one, by R^-1, to correct it. `from_raw_unchecked`
+// takes Montgomery limbs either way, so constants read the same on both.
 #[derive(Copy, Clone)]
 #[repr(transparent)] // NOTE: this is technically required for ensuring the memory layout used in the zkvm precompiles is valid
 pub struct Fp(pub(crate) [u64; 6]);
@@ -105,18 +109,25 @@ pub(crate) const MODULUS_BYTES: [u8; 48] = {
 /// INV = -(p^{-1} mod 2^64) mod 2^64
 const INV: u64 = 0x89f3_fffc_fffc_fffd;
 
-/// R_INV = (2^384)^(-1) mod p
-#[cfg(target_os = "zkvm")]
-const R_INV: Fp = Fp([
-    0xf4d38259380b4820,
-    0x7fe11274d898fafb,
-    0x343ea97914956dc8,
-    0x1797ab1458a88de9,
-    0xed5e64273c4f538b,
-    0x14fec701e8fb0ce9,
-]);
+/// `v mod p` for any 384-bit `v`, by subtracting p while it fits: 2^384 < 10p, so at most nine
+/// times.
+#[cfg(any(target_os = "zkvm", test))]
+fn reduce_384(mut v: [u64; 6]) -> [u64; 6] {
+    loop {
+        let (r0, borrow) = sbb(v[0], MODULUS[0], 0);
+        let (r1, borrow) = sbb(v[1], MODULUS[1], borrow);
+        let (r2, borrow) = sbb(v[2], MODULUS[2], borrow);
+        let (r3, borrow) = sbb(v[3], MODULUS[3], borrow);
+        let (r4, borrow) = sbb(v[4], MODULUS[4], borrow);
+        let (r5, borrow) = sbb(v[5], MODULUS[5], borrow);
+        if borrow != 0 {
+            return v;
+        }
+        v = [r0, r1, r2, r3, r4, r5];
+    }
+}
 
-/// R = 2^384 mod p
+/// R = 2^384 mod p. In the zkVM, where values are canonical, this is the element 2^384.
 const R: Fp = Fp([
     0x7609_0000_0002_fffd,
     0xebf4_000b_c40c_0002,
@@ -127,6 +138,7 @@ const R: Fp = Fp([
 ]);
 
 /// R2 = 2^(384*2) mod p
+#[cfg(not(target_os = "zkvm"))]
 const R2: Fp = Fp([
     0xf4df_1f34_1c34_1746,
     0x0a76_e6a6_09d1_04f1,
@@ -137,6 +149,7 @@ const R2: Fp = Fp([
 ]);
 
 /// R3 = 2^(384*3) mod p
+#[cfg(not(target_os = "zkvm"))]
 const R3: Fp = Fp([
     0xed48_ac6b_d94c_a1e0,
     0x315f_831e_03a7_adf8,
@@ -204,7 +217,14 @@ impl Fp {
     /// Returns one, the multiplicative identity.
     #[inline]
     pub const fn one() -> Fp {
-        R
+        #[cfg(target_os = "zkvm")]
+        {
+            Fp([1, 0, 0, 0, 0, 0])
+        }
+        #[cfg(not(target_os = "zkvm"))]
+        {
+            R
+        }
     }
 
     pub fn is_zero(&self) -> Choice {
@@ -236,14 +256,15 @@ impl Fp {
         // of 0xffff...ffff. Otherwise, it'll be zero.
         let is_some = Choice::from((borrow as u8) & 1);
 
-        // The multiplication below is a field precompile in the zkVM, and a precompile takes
-        // operands below the modulus. A value that is not canonical decodes to `None` whatever
-        // it is multiplied into, so zero stands in for it.
-        let mut tmp = Fp::conditional_select(&Fp::zero(), &tmp, is_some);
+        // A value that is not canonical decodes to `None` whatever it holds, so zero stands in
+        // for it: in the zkVM no value at or above the modulus may reach a field precompile.
+        let tmp = Fp::conditional_select(&Fp::zero(), &tmp, is_some);
 
         // Convert to Montgomery form by computing
         // (a.R^0 * R^2) / R = a.R
-        tmp *= &R2;
+        // The zkVM keeps the canonical value.
+        #[cfg(not(target_os = "zkvm"))]
+        let tmp = tmp * R2;
 
         CtOption::new(tmp, is_some)
     }
@@ -251,11 +272,7 @@ impl Fp {
     /// Converts an element of `Fp` into a byte representation in
     /// big-endian byte order.
     pub fn to_bytes(&self) -> [u8; 48] {
-        // Turn into canonical form by computing
-        // (a.R) / R = a
-        let tmp = Fp::montgomery_reduce(
-            self.0[0], self.0[1], self.0[2], self.0[3], self.0[4], self.0[5], 0, 0, 0, 0, 0, 0,
-        );
+        let tmp = self.canonical();
 
         let mut res = [0; 48];
         res[0..8].copy_from_slice(&tmp.0[5].to_be_bytes());
@@ -304,10 +321,18 @@ impl Fp {
         // that (2^384 - 1)*c is an acceptable product for the reduction. Therefore, the
         // reduction always works so long as `c` is in the field; in this case it is either the
         // constant `R2` or `R3`.
-        let d1 = Fp([limbs[11], limbs[10], limbs[9], limbs[8], limbs[7], limbs[6]]);
-        let d0 = Fp([limbs[5], limbs[4], limbs[3], limbs[2], limbs[1], limbs[0]]);
-        // Convert to Montgomery form
-        d0 * R2 + d1 * R3
+        let d1 = [limbs[11], limbs[10], limbs[9], limbs[8], limbs[7], limbs[6]];
+        let d0 = [limbs[5], limbs[4], limbs[3], limbs[2], limbs[1], limbs[0]];
+        cfg_if::cfg_if! {
+            if #[cfg(target_os = "zkvm")] {
+                // Canonical values: d0 + d1 * 2^384, each digit reduced first, as a digit may be
+                // as large as 2^384 - 1 and the precompiles take operands below p only.
+                Fp(reduce_384(d0)) + Fp(reduce_384(d1)) * R
+            } else {
+                // Convert to Montgomery form
+                Fp(d0) * R2 + Fp(d1) * R3
+            }
+        }
     }
 
     /// Returns whether or not this element is strictly lexicographically
@@ -319,9 +344,7 @@ impl Fp {
         // (p - 1) // 2.
 
         // First, because self is in Montgomery form we need to reduce it
-        let tmp = Fp::montgomery_reduce(
-            self.0[0], self.0[1], self.0[2], self.0[3], self.0[4], self.0[5], 0, 0, 0, 0, 0, 0,
-        );
+        let tmp = self.canonical();
 
         let (_, borrow) = sbb(tmp.0[0], 0xdcff_7fff_ffff_d556, 0);
         let (_, borrow) = sbb(tmp.0[1], 0x0f55_ffff_58a9_ffff, borrow);
@@ -340,9 +363,47 @@ impl Fp {
     }
 
     /// Constructs an element of `Fp` without checking that it is
-    /// canonical.
+    /// canonical. `v` is in Montgomery form, as this crate writes its constants; in the zkVM,
+    /// where elements are canonical, the conversion is done here, at compile time for a
+    /// constant.
     pub const fn from_raw_unchecked(v: [u64; 6]) -> Fp {
-        Fp(v)
+        #[cfg(target_os = "zkvm")]
+        {
+            Fp::montgomery_reduce(v[0], v[1], v[2], v[3], v[4], v[5], 0, 0, 0, 0, 0, 0)
+        }
+        #[cfg(not(target_os = "zkvm"))]
+        {
+            Fp(v)
+        }
+    }
+
+    /// The canonical value of this element, below p, as limbs in an `Fp`.
+    #[inline]
+    pub(crate) const fn canonical(&self) -> Fp {
+        #[cfg(target_os = "zkvm")]
+        {
+            *self
+        }
+        // (a.R) / R = a
+        #[cfg(not(target_os = "zkvm"))]
+        {
+            Fp::montgomery_reduce(
+                self.0[0], self.0[1], self.0[2], self.0[3], self.0[4], self.0[5], 0, 0, 0, 0, 0, 0,
+            )
+        }
+    }
+
+    /// The element of canonical limbs, which must be below p.
+    #[inline]
+    pub(crate) fn from_canonical(limbs: [u64; 6]) -> Fp {
+        #[cfg(target_os = "zkvm")]
+        {
+            Fp(limbs)
+        }
+        #[cfg(not(target_os = "zkvm"))]
+        {
+            Fp(limbs) * R2
+        }
     }
 
     /// The exponentiation operation in software, for builds outside the zkVM.
@@ -808,7 +869,6 @@ impl Fp {
                 rhs.0.as_ptr() as *const u64,
             );
         }
-        self.mul_r_inv_internal();
     }
 
     #[inline]
@@ -868,36 +928,10 @@ impl Fp {
                 unsafe {
                     syscall_bls12381_fp_mulmod(out.0.as_mut_ptr() as *mut u64, rhs.0.as_ptr() as *const u64);
                 }
-                out.mul_r_inv_internal();
                 out
             } else {
                 self.cpu_mul(rhs)
             }
-        }
-    }
-
-    /// Internal function to multiply the internal representation by `R_INV`, equivalent to transforming from
-    /// the internal Montgomery form to a plain BigInt form.
-    /// Used as a bridge between the internal Montgomery representation and the zkvm precompiles.
-    #[inline]
-    #[cfg(target_os = "zkvm")]
-    pub(crate) fn mul_r_inv_internal(&mut self) {
-        unsafe {
-            syscall_bls12381_fp_mulmod(
-                self.0.as_mut_ptr() as *mut u64,
-                R_INV.0.as_ptr() as *const u64,
-            );
-        }
-    }
-
-    /// Internal function to multiply the internal representation by `R`, equivalent to transforming from
-    /// a plain BigInt form back to the internal Montgomery form.
-    /// Used as a bridge between the internal Montgomery representation and the zkvm precompiles.
-    #[inline]
-    #[cfg(target_os = "zkvm")]
-    pub(crate) fn mul_r_internal(&mut self) {
-        unsafe {
-            syscall_bls12381_fp_mulmod(self.0.as_mut_ptr() as *mut u64, R.0.as_ptr() as *const u64);
         }
     }
 
@@ -910,7 +944,6 @@ impl Fp {
                 self.0.as_ptr() as *const u64,
             );
         }
-        self.mul_r_inv_internal();
     }
 
     /// The squaring operation in software, for builds outside the zkVM.
@@ -973,13 +1006,48 @@ impl Fp {
                 unsafe {
                     syscall_bls12381_fp_mulmod(out.0.as_mut_ptr() as *mut u64, self.0.as_ptr() as *const u64);
                 }
-                out.mul_r_inv_internal();
                 out
             } else {
                 self.cpu_square()
             }
         }
     }
+}
+
+#[test]
+fn test_reduce_384() {
+    // Each value against `from_u768`, which reduces through Montgomery form on the host.
+    let max = [u64::MAX; 6];
+    let mut p_minus_one = MODULUS;
+    p_minus_one[0] -= 1;
+    let mut p_plus_one = MODULUS;
+    p_plus_one[0] += 1;
+    let mut nine_p = [0u64; 6];
+    let mut carry = 0u128;
+    for (out, limb) in nine_p.iter_mut().zip(MODULUS) {
+        let v = limb as u128 * 9 + carry;
+        *out = v as u64;
+        carry = v >> 64;
+    }
+    assert_eq!(carry, 0);
+    for v in [
+        [0; 6],
+        [1, 0, 0, 0, 0, 0],
+        p_minus_one,
+        MODULUS,
+        p_plus_one,
+        nine_p,
+        max,
+    ] {
+        // `from_u768` reads its low digit from the first six limbs, most significant first.
+        let mut wide = [0u64; 12];
+        for i in 0..6 {
+            wide[5 - i] = v[i];
+        }
+        assert_eq!(reduce_384(v), Fp::from_u768(wide).canonical().0);
+    }
+    assert_eq!(reduce_384(MODULUS), [0; 6]);
+    assert_eq!(reduce_384(nine_p), [0; 6]);
 }
 
 #[test]

@@ -14,7 +14,7 @@ use {
         unconstrained,
     },
     pico_patch_libs::{
-        syscall_bls12381_fp2_mulmod, syscall_bls12381_fp_addmod, syscall_bls12381_fp_submod,
+        syscall_bls12381_fp2_addmod, syscall_bls12381_fp2_mulmod, syscall_bls12381_fp2_submod,
     },
 };
 
@@ -204,10 +204,19 @@ impl Fp2 {
         // au + a + bu^2 + bu
         // and because u^2 = -1, we get
         // (a - b) + (a + b)u
-
-        Fp2 {
-            c0: self.c0 - self.c1,
-            c1: self.c0 + self.c1,
+        //
+        // In the zkVM that is two field precompiles, where the product by u + 1 is one.
+        cfg_if::cfg_if! {
+            if #[cfg(target_os = "zkvm")] {
+                let mut out = *self;
+                out.mul_by_nonresidue_inp();
+                out
+            } else {
+                Fp2 {
+                    c0: self.c0 - self.c1,
+                    c1: self.c0 + self.c1,
+                }
+            }
         }
     }
 
@@ -249,16 +258,6 @@ impl Fp2 {
         )
     }
 
-    /// Internal function to multiply the internal representation by `R_INV`, equivalent to transforming from
-    /// the internal Montgomery form to a plain BigInt form.
-    /// Used as a bridge between the internal Montgomery representation and the zkvm precompiles.
-    #[inline]
-    #[cfg(target_os = "zkvm")]
-    pub(crate) fn mul_r_inv_internal(&mut self) {
-        self.c0.mul_r_inv_internal();
-        self.c1.mul_r_inv_internal();
-    }
-
     #[inline]
     #[cfg(target_os = "zkvm")]
     pub fn square_inp(&mut self) {
@@ -268,7 +267,6 @@ impl Fp2 {
                 self.c0.0.as_ptr() as *const u64,
             );
         }
-        self.mul_r_inv_internal();
     }
 
     /// The squaring operation in software, for builds outside the zkVM.
@@ -303,7 +301,6 @@ impl Fp2 {
                 unsafe {
                     syscall_bls12381_fp2_mulmod(out.c0.0.as_mut_ptr() as *mut u64, self.c0.0.as_ptr() as *const u64);
                 }
-                out.mul_r_inv_internal();
                 out
             } else {
                 self.cpu_square()
@@ -320,7 +317,6 @@ impl Fp2 {
                 rhs.c0.0.as_ptr() as *const u64,
             );
         }
-        self.mul_r_inv_internal();
     }
 
     /// The multiplication operation in software, for builds outside the zkVM.
@@ -351,7 +347,6 @@ impl Fp2 {
                 unsafe {
                     syscall_bls12381_fp2_mulmod(out.c0.0.as_mut_ptr() as *mut u64, rhs.c0.0.as_ptr() as *const u64);
                 }
-                out.mul_r_inv_internal();
                 out
             } else {
                 self.cpu_mul(rhs)
@@ -363,13 +358,9 @@ impl Fp2 {
     #[cfg(target_os = "zkvm")]
     pub fn add_inp(&mut self, rhs: &Fp2) {
         unsafe {
-            syscall_bls12381_fp_addmod(
+            syscall_bls12381_fp2_addmod(
                 self.c0.0.as_mut_ptr() as *mut u64,
                 rhs.c0.0.as_ptr() as *const u64,
-            );
-            syscall_bls12381_fp_addmod(
-                self.c1.0.as_mut_ptr() as *mut u64,
-                rhs.c1.0.as_ptr() as *const u64,
             );
         }
     }
@@ -377,14 +368,12 @@ impl Fp2 {
     #[inline]
     #[cfg(target_os = "zkvm")]
     pub fn double_inp(&mut self) {
+        // The precompile reads its second operand before it writes the first, so the two may be
+        // the same element, as for the squaring above.
         unsafe {
-            syscall_bls12381_fp_addmod(
+            syscall_bls12381_fp2_addmod(
                 self.c0.0.as_mut_ptr() as *mut u64,
                 self.c0.0.as_ptr() as *const u64,
-            );
-            syscall_bls12381_fp_addmod(
-                self.c1.0.as_mut_ptr() as *mut u64,
-                self.c1.0.as_ptr() as *const u64,
             );
         }
     }
@@ -403,8 +392,7 @@ impl Fp2 {
             if #[cfg(target_os = "zkvm")] {
                 let mut out = self.clone();
                 unsafe {
-                    syscall_bls12381_fp_addmod(out.c0.0.as_mut_ptr() as *mut u64, rhs.c0.0.as_ptr() as *const u64);
-                    syscall_bls12381_fp_addmod(out.c1.0.as_mut_ptr() as *mut u64, rhs.c1.0.as_ptr() as *const u64);
+                    syscall_bls12381_fp2_addmod(out.c0.0.as_mut_ptr() as *mut u64, rhs.c0.0.as_ptr() as *const u64);
                 }
                 out
             } else {
@@ -417,13 +405,9 @@ impl Fp2 {
     #[cfg(target_os = "zkvm")]
     pub fn sub_inp(&mut self, rhs: &Fp2) {
         unsafe {
-            syscall_bls12381_fp_submod(
+            syscall_bls12381_fp2_submod(
                 self.c0.0.as_mut_ptr() as *mut u64,
                 rhs.c0.0.as_ptr() as *const u64,
-            );
-            syscall_bls12381_fp_submod(
-                self.c1.0.as_mut_ptr() as *mut u64,
-                rhs.c1.0.as_ptr() as *const u64,
             );
         }
     }
@@ -443,8 +427,7 @@ impl Fp2 {
             if #[cfg(target_os = "zkvm")] {
                 let mut out = self.clone();
                 unsafe {
-                    syscall_bls12381_fp_submod(out.c0.0.as_mut_ptr() as *mut u64, rhs.c0.0.as_ptr() as *const u64);
-                    syscall_bls12381_fp_submod(out.c1.0.as_mut_ptr() as *mut u64, rhs.c1.0.as_ptr() as *const u64);
+                    syscall_bls12381_fp2_submod(out.c0.0.as_mut_ptr() as *mut u64, rhs.c0.0.as_ptr() as *const u64);
                 }
                 out
             } else {
@@ -470,8 +453,7 @@ impl Fp2 {
             if #[cfg(target_os = "zkvm")] {
                 let mut out = Fp2::zero();
                 unsafe {
-                    syscall_bls12381_fp_submod(out.c0.0.as_mut_ptr() as *mut u64, self.c0.0.as_ptr() as *const u64);
-                    syscall_bls12381_fp_submod(out.c1.0.as_mut_ptr() as *mut u64, self.c1.0.as_ptr() as *const u64);
+                    syscall_bls12381_fp2_submod(out.c0.0.as_mut_ptr() as *mut u64, self.c0.0.as_ptr() as *const u64);
                 }
                 out
             } else {
