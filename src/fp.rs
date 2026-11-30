@@ -234,13 +234,18 @@ impl Fp {
         // If the element is smaller than MODULUS then the
         // subtraction will underflow, producing a borrow value
         // of 0xffff...ffff. Otherwise, it'll be zero.
-        let is_some = (borrow as u8) & 1;
+        let is_some = Choice::from((borrow as u8) & 1);
+
+        // The multiplication below is a field precompile in the zkVM, and a precompile takes
+        // operands below the modulus. A value that is not canonical decodes to `None` whatever
+        // it is multiplied into, so zero stands in for it.
+        let mut tmp = Fp::conditional_select(&Fp::zero(), &tmp, is_some);
 
         // Convert to Montgomery form by computing
         // (a.R^0 * R^2) / R = a.R
         tmp *= &R2;
 
-        CtOption::new(tmp, Choice::from(is_some))
+        CtOption::new(tmp, is_some)
     }
 
     /// Converts an element of `Fp` into a byte representation in
@@ -1204,6 +1209,17 @@ fn test_from_bytes() {
     ));
 
     assert!(bool::from(Fp::from_bytes(&[0xff; 48]).is_none()));
+
+    // The modulus itself and the values just above it are not canonical.
+    let modulus = (-Fp::one()).to_bytes();
+    let mut p = modulus;
+    p[47] += 1;
+    assert!(bool::from(Fp::from_bytes(&p).is_none()));
+    let mut p_plus_one = p;
+    p_plus_one[47] += 1;
+    assert!(bool::from(Fp::from_bytes(&p_plus_one).is_none()));
+    // The largest canonical value still decodes.
+    assert_eq!(Fp::from_bytes(&modulus).unwrap(), -Fp::one());
 }
 
 #[test]
