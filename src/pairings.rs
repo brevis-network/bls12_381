@@ -703,12 +703,77 @@ impl From<G2Affine> for G2Prepared {
 
         miller_loop(&mut adder);
 
-        assert_eq!(adder.coeffs.len(), 68);
+        assert_eq!(adder.coeffs.len(), G2Prepared::LINES);
 
         G2Prepared {
             infinity: is_identity,
             coeffs: adder.coeffs,
         }
+    }
+}
+
+#[cfg(feature = "alloc")]
+#[cfg_attr(docsrs, doc(cfg(all(feature = "pairings", feature = "alloc"))))]
+/// One line of a [`G2Prepared`]: the coefficients one step of the Miller loop evaluates at the
+/// $\mathbb{G}_1$ point. A constant one is built by [`G2LineCoeffs::from_raw_unchecked`], so a
+/// $\mathbb{G}_2$ point fixed at compile time is prepared at compile time too
+/// ([`G2Prepared::from_line_coeffs`]).
+#[derive(Copy, Clone, Debug)]
+pub struct G2LineCoeffs((Fp2, Fp2, Fp2));
+
+#[cfg(feature = "alloc")]
+impl G2LineCoeffs {
+    /// The line of the six `Fp` limb arrays `raw`, in the order `(c0.c0, c0.c1, c1.c0, c1.c1,
+    /// c2.c0, c2.c1)`, each in the Montgomery form [`Fp::from_raw_unchecked`] takes: what
+    /// [`G2Prepared::to_raw_line_coeffs`] writes. Nothing is checked; in the zkVM, where field
+    /// elements are canonical, a constant's conversion is done at compile time.
+    pub const fn from_raw_unchecked(raw: [[u64; 6]; 6]) -> G2LineCoeffs {
+        G2LineCoeffs((
+            Fp2 {
+                c0: Fp::from_raw_unchecked(raw[0]),
+                c1: Fp::from_raw_unchecked(raw[1]),
+            },
+            Fp2 {
+                c0: Fp::from_raw_unchecked(raw[2]),
+                c1: Fp::from_raw_unchecked(raw[3]),
+            },
+            Fp2 {
+                c0: Fp::from_raw_unchecked(raw[4]),
+                c1: Fp::from_raw_unchecked(raw[5]),
+            },
+        ))
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl G2Prepared {
+    /// How many lines a prepared point has: one per doubling and addition step of the Miller loop.
+    pub const LINES: usize = 68;
+
+    /// The prepared point of `lines`, which are those of a point that is not the identity, as
+    /// [`G2Prepared::to_raw_line_coeffs`] gives them: the same as `G2Prepared::from` that point,
+    /// without its Miller loop. Lines that are no point's give pairings that mean nothing.
+    pub fn from_line_coeffs(lines: &[G2LineCoeffs; Self::LINES]) -> G2Prepared {
+        G2Prepared {
+            infinity: Choice::from(0u8),
+            coeffs: lines.iter().map(|line| line.0).collect(),
+        }
+    }
+
+    /// The lines of this prepared point, for [`G2LineCoeffs::from_raw_unchecked`]: `None` for
+    /// the identity, which has none. Outside the zkVM only, where the limbs are in Montgomery
+    /// form; a build script writes a constant point's lines with it.
+    #[cfg(not(target_os = "zkvm"))]
+    pub fn to_raw_line_coeffs(&self) -> Option<Vec<[[u64; 6]; 6]>> {
+        if bool::from(self.infinity) {
+            return None;
+        }
+        Some(
+            self.coeffs
+                .iter()
+                .map(|(a, b, c)| [a.c0.0, a.c1.0, b.c0.0, b.c1.0, c.c0.0, c.c1.0])
+                .collect(),
+        )
     }
 }
 
@@ -1255,4 +1320,30 @@ fn tricking_miller_loop_result() {
         .final_exponentiation(),
         Gt::identity()
     );
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn test_prepared_from_line_coeffs() {
+    // A constant's lines are built at compile time.
+    const _ZERO: G2LineCoeffs = G2LineCoeffs::from_raw_unchecked([[0; 6]; 6]);
+
+    let p = G1Affine::from(G1Projective::generator() * Scalar::from(7u64));
+    let q3 = G2Affine::from(G2Projective::generator() * Scalar::from(3u64));
+    for q in [G2Affine::generator(), -G2Affine::generator(), q3] {
+        let prepared = G2Prepared::from(q);
+        let raw = prepared.to_raw_line_coeffs().unwrap();
+        assert_eq!(raw.len(), G2Prepared::LINES);
+        let lines: [G2LineCoeffs; G2Prepared::LINES] =
+            core::array::from_fn(|i| G2LineCoeffs::from_raw_unchecked(raw[i]));
+        let rebuilt = G2Prepared::from_line_coeffs(&lines);
+        assert_eq!(rebuilt.to_raw_line_coeffs().unwrap(), raw);
+        assert_eq!(
+            multi_miller_loop(&[(&p, &rebuilt)]).final_exponentiation(),
+            pairing(&p, &q)
+        );
+    }
+    assert!(G2Prepared::from(G2Affine::identity())
+        .to_raw_line_coeffs()
+        .is_none());
 }
