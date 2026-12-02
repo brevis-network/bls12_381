@@ -522,8 +522,9 @@ impl Group for Gt {
     }
 
     fn generator() -> Self {
-        // pairing(&G1Affine::generator(), &G2Affine::generator())
-        Gt(Fp12 {
+        // pairing(&G1Affine::generator(), &G2Affine::generator()), a `const` so that the zkVM build
+        // converts its limbs at compile time.
+        const GENERATOR: Gt = Gt(Fp12 {
             c0: Fp6 {
                 c0: Fp2 {
                     c0: Fp::from_raw_unchecked([
@@ -636,7 +637,8 @@ impl Group for Gt {
                     ]),
                 },
             },
-        })
+        });
+        GENERATOR
     }
 
     fn is_identity(&self) -> Choice {

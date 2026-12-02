@@ -26,6 +26,7 @@ use crate::Scalar;
 /// "unchecked" API was misused.
 #[cfg_attr(docsrs, doc(cfg(feature = "groups")))]
 #[derive(Copy, Clone, Debug)]
+#[repr(C)] // Fixed field offsets: kzg-rs writes its setup points into this layout.
 pub struct G2Affine {
     pub x: Fp2,
     pub y: Fp2,

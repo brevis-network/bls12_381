@@ -343,7 +343,7 @@ impl Fp {
         // and there is no underflow, then the element must be larger than
         // (p - 1) // 2.
 
-        // First, because self is in Montgomery form we need to reduce it
+        // First, the canonical value, which outside the zkVM is out of Montgomery form.
         let tmp = self.canonical();
 
         let (_, borrow) = sbb(tmp.0[0], 0xdcff_7fff_ffff_d556, 0);
@@ -396,6 +396,10 @@ impl Fp {
     /// The element of canonical limbs, which must be below p.
     #[inline]
     pub(crate) fn from_canonical(limbs: [u64; 6]) -> Fp {
+        debug_assert!(
+            limbs.iter().rev().lt(MODULUS.iter().rev()),
+            "canonical limbs at or above the modulus"
+        );
         #[cfg(target_os = "zkvm")]
         {
             Fp(limbs)

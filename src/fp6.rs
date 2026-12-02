@@ -190,32 +190,32 @@ impl Fp6 {
         let c2 = self.c2.frobenius_map();
 
         // c1 = c1 * (u + 1)^((p - 1) / 3)
-        let c1 = c1
-            * Fp2 {
-                c0: Fp::zero(),
-                c1: Fp::from_raw_unchecked([
-                    0xcd03_c9e4_8671_f071,
-                    0x5dab_2246_1fcd_a5d2,
-                    0x5870_42af_d385_1b95,
-                    0x8eb6_0ebe_01ba_cb9e,
-                    0x03f9_7d6e_83d0_50d2,
-                    0x18f0_2065_5463_8741,
-                ]),
-            };
+        const C1_MUL: Fp2 = Fp2 {
+            c0: Fp::zero(),
+            c1: Fp::from_raw_unchecked([
+                0xcd03_c9e4_8671_f071,
+                0x5dab_2246_1fcd_a5d2,
+                0x5870_42af_d385_1b95,
+                0x8eb6_0ebe_01ba_cb9e,
+                0x03f9_7d6e_83d0_50d2,
+                0x18f0_2065_5463_8741,
+            ]),
+        };
+        let c1 = c1 * C1_MUL;
 
         // c2 = c2 * (u + 1)^((2p - 2) / 3)
-        let c2 = c2
-            * Fp2 {
-                c0: Fp::from_raw_unchecked([
-                    0x890d_c9e4_8675_45c3,
-                    0x2af3_2253_3285_a5d5,
-                    0x5088_0866_309b_7e2c,
-                    0xa20d_1b8c_7e88_1024,
-                    0x14e4_f04f_e2db_9068,
-                    0x14e5_6d3f_1564_853a,
-                ]),
-                c1: Fp::zero(),
-            };
+        const C2_MUL: Fp2 = Fp2 {
+            c0: Fp::from_raw_unchecked([
+                0x890d_c9e4_8675_45c3,
+                0x2af3_2253_3285_a5d5,
+                0x5088_0866_309b_7e2c,
+                0xa20d_1b8c_7e88_1024,
+                0x14e4_f04f_e2db_9068,
+                0x14e5_6d3f_1564_853a,
+            ]),
+            c1: Fp::zero(),
+        };
+        let c2 = c2 * C2_MUL;
 
         Fp6 { c0, c1, c2 }
     }
