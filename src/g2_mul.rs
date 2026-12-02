@@ -63,40 +63,12 @@ pub(crate) struct RawG2 {
 
 /// `f`'s canonical limbs.
 pub(crate) fn fp_to_canonical(f: &Fp) -> [u64; 6] {
-    #[cfg(target_os = "zkvm")]
-    {
-        let mut f = *f;
-        f.mul_r_inv_internal();
-        f.0
-    }
-    #[cfg(not(target_os = "zkvm"))]
-    {
-        let be = f.to_bytes();
-        let mut limbs = [0u64; 6];
-        for (i, limb) in limbs.iter_mut().enumerate() {
-            *limb = u64::from_be_bytes(be[40 - 8 * i..48 - 8 * i].try_into().unwrap());
-        }
-        limbs
-    }
+    f.canonical().0
 }
 
 /// The field element of canonical limbs.
 pub(crate) fn fp_from_canonical(limbs: &[u64]) -> Fp {
-    let limbs: [u64; 6] = limbs.try_into().unwrap();
-    #[cfg(target_os = "zkvm")]
-    {
-        let mut f = Fp(limbs);
-        f.mul_r_internal();
-        f
-    }
-    #[cfg(not(target_os = "zkvm"))]
-    {
-        let mut be = [0u8; 48];
-        for (i, limb) in limbs.iter().enumerate() {
-            be[40 - 8 * i..48 - 8 * i].copy_from_slice(&limb.to_be_bytes());
-        }
-        Fp::from_bytes(&be).unwrap()
-    }
+    Fp::from_canonical(limbs.try_into().unwrap())
 }
 
 /// `p - a` for a canonical nonzero `a`.

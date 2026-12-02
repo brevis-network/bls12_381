@@ -191,6 +191,26 @@ pub(crate) const B: Fp = Fp::from_raw_unchecked([
     0x09d6_4551_3d83_de7e,
 ]);
 
+/// The x-coordinate of the fixed generator, [`G1Affine::generator`].
+const GENERATOR_X: Fp = Fp::from_raw_unchecked([
+    0x5cb3_8790_fd53_0c16,
+    0x7817_fc67_9976_fff5,
+    0x154f_95c7_143b_a1c1,
+    0xf0ae_6acd_f3d0_e747,
+    0xedce_6ecc_21db_f440,
+    0x1201_7741_9e0b_fb75,
+]);
+
+/// The y-coordinate of the fixed generator.
+const GENERATOR_Y: Fp = Fp::from_raw_unchecked([
+    0xbaac_93d5_0ce7_2271,
+    0x8c22_631a_7918_fd8e,
+    0xdd59_5f13_5707_25ce,
+    0x51ac_5829_5040_5194,
+    0x0e1c_8c3f_ad00_59c0,
+    0x0bbc_3efc_5008_a26a,
+]);
+
 impl G1Affine {
     /// Returns the identity of the group: the point at infinity.
     pub fn identity() -> G1Affine {
@@ -205,22 +225,8 @@ impl G1Affine {
     /// for how this generator is chosen.
     pub fn generator() -> G1Affine {
         G1Affine {
-            x: Fp::from_raw_unchecked([
-                0x5cb3_8790_fd53_0c16,
-                0x7817_fc67_9976_fff5,
-                0x154f_95c7_143b_a1c1,
-                0xf0ae_6acd_f3d0_e747,
-                0xedce_6ecc_21db_f440,
-                0x1201_7741_9e0b_fb75,
-            ]),
-            y: Fp::from_raw_unchecked([
-                0xbaac_93d5_0ce7_2271,
-                0x8c22_631a_7918_fd8e,
-                0xdd59_5f13_5707_25ce,
-                0x51ac_5829_5040_5194,
-                0x0e1c_8c3f_ad00_59c0,
-                0x0bbc_3efc_5008_a26a,
-            ]),
+            x: GENERATOR_X,
+            y: GENERATOR_Y,
             infinity: Choice::from(0u8),
         }
     }
@@ -447,28 +453,18 @@ impl G1Affine {
                 // The add precompile only works when P != Q and P != -Q
                 if self.x != rhs.x {
                     // In this case, we know that P != Q and P != -Q, since both Q and -Q have the same `x` coordinate
+                    // Coordinates are canonical in the zkVM, as the precompile takes them.
                     let mut res = self.clone();
-                    res.x.mul_r_inv_internal();
-                    res.y.mul_r_inv_internal();
-                    let mut other = rhs.clone();
-                    other.x.mul_r_inv_internal();
-                    other.y.mul_r_inv_internal();
                     unsafe {
-                        syscall_bls12381_add(res.x.0.as_mut_ptr() as *mut [u64; 12], other.x.0.as_ptr() as *const [u64; 12]);
+                        syscall_bls12381_add(res.x.0.as_mut_ptr() as *mut [u64; 12], rhs.x.0.as_ptr() as *const [u64; 12]);
                     }
-                    res.x.mul_r_internal();
-                    res.y.mul_r_internal();
                     res
                 } else if self.y == rhs.y {
                     // In this case, we know that P == Q, since both `x` and `y` are equal, so use the double precompile instead
                     let mut res = self.clone();
-                    res.x.mul_r_inv_internal();
-                    res.y.mul_r_inv_internal();
                     unsafe {
                         syscall_bls12381_double(res.x.0.as_mut_ptr() as *mut [u64; 12]);
                     }
-                    res.x.mul_r_internal();
-                    res.y.mul_r_internal();
                     res
                 } else {
                     // In this case, we know that P == -Q, since `x` is equal but `y` is different, so we can just return the identity
@@ -491,13 +487,9 @@ impl G1Affine {
         }
         cfg_if::cfg_if! {
             if #[cfg(target_os = "zkvm")] {
-                self.x.mul_r_inv_internal();
-                self.y.mul_r_inv_internal();
                 unsafe {
                     syscall_bls12381_double(self.x.0.as_mut_ptr() as *mut [u64; 12]);
                 }
-                self.x.mul_r_internal();
-                self.y.mul_r_internal();
                 self
             } else {
                 let proj = G1Projective::from(self);
@@ -705,22 +697,8 @@ impl G1Projective {
     /// for how this generator is chosen.
     pub fn generator() -> G1Projective {
         G1Projective {
-            x: Fp::from_raw_unchecked([
-                0x5cb3_8790_fd53_0c16,
-                0x7817_fc67_9976_fff5,
-                0x154f_95c7_143b_a1c1,
-                0xf0ae_6acd_f3d0_e747,
-                0xedce_6ecc_21db_f440,
-                0x1201_7741_9e0b_fb75,
-            ]),
-            y: Fp::from_raw_unchecked([
-                0xbaac_93d5_0ce7_2271,
-                0x8c22_631a_7918_fd8e,
-                0xdd59_5f13_5707_25ce,
-                0x51ac_5829_5040_5194,
-                0x0e1c_8c3f_ad00_59c0,
-                0x0bbc_3efc_5008_a26a,
-            ]),
+            x: GENERATOR_X,
+            y: GENERATOR_Y,
             z: Fp::one(),
         }
     }

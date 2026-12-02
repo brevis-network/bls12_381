@@ -51,16 +51,16 @@ impl MillerLoopResult {
             cfg_if::cfg_if! {
                 if #[cfg(target_os = "zkvm")] {
                     // c0 = b.square().mul_by_nonresidue() + a.square()
-                    // c1 = (a + b).square() - a.square() - b.square()
+                    // c1 = 2ab
+                    // A product costs the zkVM one precompile, as a sum does, so 2ab is a product
+                    // and a doubling rather than (a + b)^2 - a^2 - b^2.
                     let mut t0 = a;
                     t0.square_inp();
                     let mut c0 = b;
                     c0.square_inp();
                     let mut c1 = a;
-                    c1.add_inp(&b);
-                    c1.square_inp();
-                    c1.sub_inp(&t0);
-                    c1.sub_inp(&c0);
+                    c1.mul_inp(&b);
+                    c1.double_inp();
                     c0.mul_by_nonresidue_inp();
                     c0.add_inp(&t0);
                     (c0, c1)
@@ -102,8 +102,7 @@ impl MillerLoopResult {
             // For A
             cfg_if::cfg_if! {
                 if #[cfg(target_os = "zkvm")] {
-                    z0 = -z0;
-                    z0.add_inp(&t0);
+                    z0 = t0 - z0;
                     z0.double_inp();
                     z0.add_inp(&t0);
 
@@ -132,8 +131,7 @@ impl MillerLoopResult {
             // For C
             cfg_if::cfg_if! {
                 if #[cfg(target_os = "zkvm")] {
-                    z4 = -z4;
-                    z4.add_inp(&t0);
+                    z4 = t0 - z4;
                     z4.double_inp();
                     z4.add_inp(&t0);
 
@@ -157,8 +155,7 @@ impl MillerLoopResult {
                     z2.double_inp();
                     z2.add_inp(&t3);
 
-                    z3 = -z3;
-                    z3.add_inp(&t2);
+                    z3 = t2 - z3;
                     z3.double_inp();
                     z3.add_inp(&t2);
                 } else {
@@ -196,8 +193,8 @@ impl MillerLoopResult {
             let (t0, t1) = fp4_square(f.c0.c0, f.c1.c1);
 
             // For A
-            f.c0.c0 = -f.c0.c0;
-            f.c0.c0.add_inp(&t0);
+            // z = 3t - 2z: (t - z) doubled, plus t.
+            f.c0.c0 = t0 - f.c0.c0;
             f.c0.c0.double_inp();
             f.c0.c0.add_inp(&t0);
 
@@ -209,8 +206,7 @@ impl MillerLoopResult {
             let (t2, mut t3) = fp4_square(f.c0.c1, f.c1.c2);
 
             // For C
-            f.c0.c1 = -f.c0.c1;
-            f.c0.c1.add_inp(&t0);
+            f.c0.c1 = t0 - f.c0.c1;
             f.c0.c1.double_inp();
             f.c0.c1.add_inp(&t0);
 
@@ -224,8 +220,7 @@ impl MillerLoopResult {
             f.c1.c0.double_inp();
             f.c1.c0.add_inp(&t3);
 
-            f.c0.c2 = -f.c0.c2;
-            f.c0.c2.add_inp(&t2);
+            f.c0.c2 = t2 - f.c0.c2;
             f.c0.c2.double_inp();
             f.c0.c2.add_inp(&t2);
         }
@@ -263,13 +258,9 @@ impl MillerLoopResult {
 
         cfg_if::cfg_if! {
             if #[cfg(target_os = "zkvm")] {
+                // f^(p^6), which is the conjugate of f.
                 let mut t0 = self.0;
-                t0.frobenius_map_inp();
-                t0.frobenius_map_inp();
-                t0.frobenius_map_inp();
-                t0.frobenius_map_inp();
-                t0.frobenius_map_inp();
-                t0.frobenius_map_inp();
+                t0.conjugate_inp();
 
                 let mut t2 = self.0.invert().unwrap();
                 t2.mul_inp(&t0);
@@ -531,8 +522,9 @@ impl Group for Gt {
     }
 
     fn generator() -> Self {
-        // pairing(&G1Affine::generator(), &G2Affine::generator())
-        Gt(Fp12 {
+        // pairing(&G1Affine::generator(), &G2Affine::generator()), a `const` so that the zkVM build
+        // converts its limbs at compile time.
+        const GENERATOR: Gt = Gt(Fp12 {
             c0: Fp6 {
                 c0: Fp2 {
                     c0: Fp::from_raw_unchecked([
@@ -645,7 +637,8 @@ impl Group for Gt {
                     ]),
                 },
             },
-        })
+        });
+        GENERATOR
     }
 
     fn is_identity(&self) -> Choice {
@@ -898,17 +891,21 @@ fn doubling_step(r: &mut G2Projective) -> (Fp2, Fp2, Fp2) {
     tmp1.square_inp();
     let mut tmp2 = tmp1;
     tmp2.square_inp();
+    // A product costs the zkVM one precompile, as a sum does: each (a + b)^2 - a^2 - b^2 of the
+    // algorithm is 2ab here, a product and a doubling.
+    //
+    // tmp3 = ((x + y^2)^2 - x^2 - y^4) * 2 = 4xy^2
     let mut tmp3 = tmp1;
-    tmp3.add_inp(&r.x);
-    tmp3.square_inp();
-    tmp3.sub_inp(&tmp0);
-    tmp3.sub_inp(&tmp2);
+    tmp3.mul_inp(&r.x);
+    tmp3.double_inp();
     tmp3.double_inp();
     let mut tmp4 = tmp0;
     tmp4.add_inp(&tmp0);
     tmp4.add_inp(&tmp0);
+    // tmp6 = (x + tmp4)^2 - x^2 - tmp4^2 = 2 * x * tmp4
     let mut tmp6 = r.x;
-    tmp6.add_inp(&tmp4);
+    tmp6.mul_inp(&tmp4);
+    tmp6.double_inp();
     let mut tmp5 = tmp4;
     tmp5.square_inp();
     let mut zsquared = r.z;
@@ -916,10 +913,9 @@ fn doubling_step(r: &mut G2Projective) -> (Fp2, Fp2, Fp2) {
     r.x = tmp5;
     r.x.sub_inp(&tmp3);
     r.x.sub_inp(&tmp3);
-    r.z.add_inp(&r.y);
-    r.z.square_inp();
-    r.z.sub_inp(&tmp1);
-    r.z.sub_inp(&zsquared);
+    // z = (z + y)^2 - y^2 - z^2 = 2yz
+    r.z.mul_inp(&r.y);
+    r.z.double_inp();
     r.y = tmp3;
     r.y.sub_inp(&r.x);
     r.y.mul_inp(&tmp4);
@@ -931,9 +927,6 @@ fn doubling_step(r: &mut G2Projective) -> (Fp2, Fp2, Fp2) {
     tmp3.mul_inp(&zsquared);
     tmp3.double_inp();
     let tmp3 = -tmp3;
-    tmp6.square_inp();
-    tmp6.sub_inp(&tmp0);
-    tmp6.sub_inp(&tmp5);
     tmp1.double_inp();
     tmp1.double_inp();
     tmp6.sub_inp(&tmp1);
@@ -979,15 +972,13 @@ fn doubling_step(r: &mut G2Projective) -> (Fp2, Fp2, Fp2) {
 #[cfg(target_os = "zkvm")]
 fn addition_step(r: &mut G2Projective, q: &G2Affine) -> (Fp2, Fp2, Fp2) {
     // Adaptation of Algorithm 27, https://eprint.iacr.org/2010/354.pdf
+    // As in `doubling_step`, each (a + b)^2 - a^2 - b^2 is 2ab.
     let mut zsquared = r.z;
     zsquared.square_inp();
-    let mut ysquared = q.y;
-    ysquared.square_inp();
+    // t0 = ((y_q + z)^2 - y_q^2 - z^2) * z^2 = 2 * y_q * z * z^2
     let mut t0 = q.y;
-    t0.add_inp(&r.z);
-    t0.square_inp();
-    t0.sub_inp(&ysquared);
-    t0.sub_inp(&zsquared);
+    t0.mul_inp(&r.z);
+    t0.double_inp();
     t0.mul_inp(&zsquared);
     let mut t1 = zsquared;
     t1.mul_inp(&q.x);
@@ -1009,23 +1000,19 @@ fn addition_step(r: &mut G2Projective, q: &G2Affine) -> (Fp2, Fp2, Fp2) {
     r.x.sub_inp(&t4);
     r.x.sub_inp(&t3);
     r.x.sub_inp(&t3);
-    r.z.add_inp(&t1);
-    r.z.square_inp();
-    r.z.sub_inp(&zsquared);
-    r.z.sub_inp(&t2);
+    // z = (z + t1)^2 - z^2 - t1^2 = 2 * z * t1
+    r.z.mul_inp(&t1);
+    r.z.double_inp();
+    // t6 = (y_q + z)^2 - y_q^2 - z^2 = 2 * y_q * z, of the new z
     let mut t6 = q.y;
-    t6.add_inp(&r.z);
+    t6.mul_inp(&r.z);
+    t6.double_inp();
     t3.sub_inp(&r.x);
     t3.mul_inp(&t0);
     t4.mul_inp(&r.y);
     t4.double_inp();
     r.y = t3;
     r.y.sub_inp(&t4);
-    t6.square_inp();
-    t6.sub_inp(&ysquared);
-    let mut ztsquared = r.z;
-    ztsquared.square_inp();
-    t6.sub_inp(&ztsquared);
     t5.double_inp();
     t5.sub_inp(&t6);
     let mut t6 = r.z;
