@@ -1058,7 +1058,20 @@ impl G2Projective {
     /// This is equivalent to multiplying by $h\_\textrm{eff} = 3(z^2 - 1) \cdot
     /// h_2$, where $h_2$ is the cofactor of $\mathbb{G}\_2$ and $z$ is the
     /// parameter of BLS12-381.
+    ///
+    /// In the zkVM, a point of the curve takes the same steps on the G2 precompiles; a point off
+    /// it, which those cannot take, the formulas below.
     pub fn clear_cofactor(&self) -> G2Projective {
+        #[cfg(target_os = "zkvm")]
+        {
+            use crate::g2_mul::{clear_cofactor_with, G2Ops, RawG2};
+
+            let p = G2Affine::from(self);
+            if bool::from(p.is_on_curve()) {
+                return clear_cofactor_with::<RawG2>(&p).into_projective();
+            }
+        }
+
         let t1 = self.mul_by_x(); // [x] P
         let t2 = self.psi(); // psi(P)
 
