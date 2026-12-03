@@ -1,7 +1,7 @@
 //! Variable-time $\mathbb{G}_2$ arithmetic for the zkVM, where the prover knows every input
 //! anyway: the addition of two affine points, a windowed single multiplication, a multiscalar
 //! multiplication that splits each scalar into four 64-bit digits with the $\psi$ endomorphism
-//! before Straus or Pippenger, and the subgroup check.
+//! before Straus or Pippenger, the subgroup check, and the clearing of the cofactor.
 //!
 //! The algorithms run over [`G2Ops`]: projective points off the zkVM, and in it [`RawG2`], affine
 //! points in canonical coordinates whose additions and doublings are the G2 precompiles.
@@ -286,18 +286,23 @@ pub(crate) fn multiply_windowed<A: G2Ops>(p: A, by: &[u8]) -> A {
     acc.unwrap_or_else(A::identity)
 }
 
-/// Whether `[x] p = psi(p)`, as [`G2Affine::is_torsion_free`] checks it: `[|x|] p = -psi(p)`.
-#[cfg(test)]
-pub(crate) fn is_torsion_free_with<A: G2Ops + PartialEq>(p: &G2Affine) -> bool {
-    let point = A::from_affine(p);
-    let mut acc = point;
+/// `[|x|] p` by double-and-add, 63 doublings and 5 additions: $|x|$ has six bits set, too few
+/// for the table of [`multiply_windowed`] to pay for itself.
+pub(crate) fn mul_by_abs_x<A: G2Ops>(p: &A) -> A {
+    let mut acc = *p;
     for bit in (0..63 - X.leading_zeros()).rev() {
         acc = acc.twice();
         if (X >> bit) & 1 == 1 {
-            acc = acc.plus(&point);
+            acc = acc.plus(p);
         }
     }
-    acc == A::from_affine(&psi_affine(p)).negated()
+    acc
+}
+
+/// Whether `[x] p = psi(p)`, as [`G2Affine::is_torsion_free`] checks it: `[|x|] p = -psi(p)`.
+#[cfg(test)]
+pub(crate) fn is_torsion_free_with<A: G2Ops + PartialEq>(p: &G2Affine) -> bool {
+    mul_by_abs_x(&A::from_affine(p)) == A::from_affine(&psi_affine(p)).negated()
 }
 
 impl G2Projective {
@@ -369,6 +374,33 @@ pub(crate) fn psi_affine(p: &G2Affine) -> G2Affine {
         y: q.y,
         infinity: p.infinity,
     }
+}
+
+/// $\psi^2$ of an affine point, which stays affine as for [`psi_affine`].
+pub(crate) fn psi2_affine(p: &G2Affine) -> G2Affine {
+    let q = G2Projective::from(p).psi2();
+    G2Affine {
+        x: q.x,
+        y: q.y,
+        infinity: p.infinity,
+    }
+}
+
+/// [`G2Projective::clear_cofactor`] over `A`, for a point of the curve in $\mathbb{G}_2$ or not:
+/// $\psi^2(2P) + \[x^2 - x - 1\] P + \[x - 1\] \psi(P)$, with $\[x\] = -\[|x|\]$.
+///
+/// Outside $\mathbb{G}_2$, $\psi$ is not $\[x\]$, and nothing here takes it to be. $\psi^2(2P)$
+/// is $\[2\] \psi^2(P)$: $\psi$ is an endomorphism of the whole curve.
+pub(crate) fn clear_cofactor_with<A: G2Ops>(p: &G2Affine) -> A {
+    let point = A::from_affine(p);
+    let t1 = mul_by_abs_x(&point).negated(); // [x] P
+    let t2 = A::from_affine(&psi_affine(p)); // psi(P)
+    A::from_affine(&psi2_affine(p))
+        .twice() // psi^2(2P)
+        .plus(&mul_by_abs_x(&t1.plus(&t2)).negated()) // + [x^2] P + [x] psi(P)
+        .plus(&t1.negated()) // + [x^2 - x] P + [x] psi(P)
+        .plus(&t2.negated()) // + [x^2 - x] P + [x - 1] psi(P)
+        .plus(&point.negated()) // + [x^2 - x - 1] P + [x - 1] psi(P)
 }
 
 /// `(P, k)` pairs as `([|x|^i] P, digit_i)`: $[|x|] P = -\psi(P)$. Pairs whose point is the
@@ -825,6 +857,95 @@ mod tests {
             assert!(is_torsion_free_with::<G2Projective>(&p));
         }
         // off the subgroup in `test_is_torsion_free` and `test_clear_cofactor`
+    }
+
+    #[test]
+    fn mul_by_abs_x_multiplies_by_abs_x() {
+        let mut rng = rng();
+        let by = X.to_le_bytes();
+        for p in [
+            G2Affine::identity(),
+            G2Affine::generator(),
+            G2Affine::from(G2Projective::random(&mut rng)),
+            outside_the_subgroup(),
+        ] {
+            let expected = multiply_windowed(G2Projective::from(p), &by);
+            assert_eq!(mul_by_abs_x(&G2Projective::from(p)), expected);
+            assert_eq!(
+                mul_by_abs_x(&RawG2::from_affine(&p)).into_projective(),
+                expected
+            );
+        }
+    }
+
+    /// `[h_2 r / 13^2] p`: the part of `p` whose order divides $13^2$, which divides $h_2$.
+    fn order_dividing_169(p: &G2Affine) -> G2Affine {
+        // h_2 r / 169, little-endian
+        const BY: [u8; 95] = [
+            0xdd, 0xcf, 0x41, 0x09, 0x38, 0xe3, 0xf4, 0x29, 0x45, 0x91, 0x81, 0x82, 0x88, 0x29,
+            0x06, 0xa7, 0xf8, 0x8f, 0xfd, 0xc3, 0x33, 0x5c, 0xca, 0xb3, 0xb4, 0x50, 0xc7, 0x18,
+            0x2d, 0x8f, 0x56, 0x96, 0x8e, 0xd7, 0x37, 0x77, 0x90, 0x1e, 0x46, 0xd6, 0x48, 0x5b,
+            0xfc, 0xf1, 0x0f, 0xc1, 0xda, 0xcf, 0xb8, 0xed, 0x7c, 0x5f, 0xd4, 0xf5, 0x77, 0x36,
+            0xd3, 0xa7, 0x57, 0x15, 0xd7, 0x07, 0x39, 0xb3, 0xca, 0x96, 0x43, 0xc8, 0xbd, 0xb9,
+            0xf3, 0x56, 0x83, 0x70, 0xb6, 0xa6, 0x1f, 0x1c, 0xba, 0x28, 0xb7, 0x65, 0x0c, 0x0a,
+            0x44, 0x6c, 0x13, 0xa7, 0x31, 0xa7, 0xcd, 0x49, 0x54, 0x00, 0x04,
+        ];
+        G2Affine::from(G2Projective::from(p).multiply_vartime(&BY))
+    }
+
+    /// Points of $\mathbb{G}_2$ and points outside it, among them points of small order and
+    /// points with a part of small order, on which the precompiles meet equal and opposite
+    /// operands.
+    #[test]
+    fn the_raw_cofactor_clearing_agrees() {
+        let mut rng = rng();
+        let outside: Vec<G2Affine> = (1u64..)
+            .filter_map(|i| with_x(i, 0))
+            .filter(|p| !bool::from(p.is_torsion_free()))
+            .take(4)
+            .collect();
+        let small: Vec<G2Affine> = outside
+            .iter()
+            .map(order_dividing_169)
+            .filter(|q| !bool::from(q.is_identity()))
+            .collect();
+        assert!(!small.is_empty());
+        for q in &small {
+            assert!(bool::from(
+                G2Projective::from(q).multiply_vartime(&[169]).is_identity()
+            ));
+        }
+        let g = G2Affine::from(G2Projective::random(&mut rng));
+        let mut points = vec![G2Affine::identity(), G2Affine::generator(), g];
+        points.extend(&outside);
+        points.extend(&small);
+        points.extend(
+            small
+                .iter()
+                .map(|q| G2Affine::from(G2Projective::from(q) + g)),
+        );
+        for p in &points {
+            let expected = G2Projective::from(p).clear_cofactor();
+            assert!(bool::from(G2Affine::from(expected).is_torsion_free()));
+            assert_eq!(clear_cofactor_with::<RawG2>(p).into_projective(), expected);
+            assert_eq!(clear_cofactor_with::<G2Projective>(p), expected);
+        }
+    }
+
+    /// What `MAP_FP2_TO_G2` clears: images of the map.
+    #[cfg(feature = "experimental")]
+    #[test]
+    fn the_raw_cofactor_clearing_agrees_on_the_map() {
+        use crate::hash_to_curve::MapToCurve;
+
+        let mut rng = rng();
+        for _ in 0..8 {
+            let p = G2Affine::from(G2Projective::map_to_curve(&Fp2::random(&mut rng)));
+            assert_eq!(
+                clear_cofactor_with::<RawG2>(&p).into_projective(),
+                G2Projective::from(p).clear_cofactor()
+            );
+        }
     }
 
     fn naive(points: &[G2Affine], scalars: &[Scalar]) -> G2Projective {
