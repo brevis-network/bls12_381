@@ -73,6 +73,7 @@ dependencies = [
  "group",
  "hex",
  "hex-literal",
+ "num-bigint",
  "pairing",
  "pico-patch-libs",
  "rand",
@@ -489,10 +490,29 @@ dependencies = [
 ]
 
 [[package]]
-name = "num-traits"
-version = "0.2.15"
+name = "num-bigint"
+version = "0.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "578ede34cf02f8924ab9447f50c28075b4d3e5b269972345e7e0372b38c6cdcd"
+checksum = "c89e69e7e0f03bea5ef08013795c25018e101932225a656383bd384495ecc367"
+dependencies = [
+ "num-integer",
+ "num-traits",
+]
+
+[[package]]
+name = "num-integer"
+version = "0.1.47"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ce2d95d4b3734dc35aa2f45e1aa22cd416814592a4f9d9205e11affd5b8e10b"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
+name = "num-traits"
+version = "0.2.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
 dependencies = [
  "autocfg",
 ]
@@ -531,7 +551,7 @@ dependencies = [
 [[package]]
 name = "pico-patch-libs"
 version = "3.2.0"
-source = "git+https://github.com/brevis-network/pico?rev=a56d10852397deeac2d1cb2d8a93448c3e351d8d#a56d10852397deeac2d1cb2d8a93448c3e351d8d"
+source = "git+https://github.com/brevis-network/pico?rev=16500f18d3d14511b5313b3e0a0a98467ea4ea65#16500f18d3d14511b5313b3e0a0a98467ea4ea65"
 dependencies = [
  "bincode",
  "elliptic-curve",

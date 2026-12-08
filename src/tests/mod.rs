@@ -1,5 +1,8 @@
 use super::*;
 
+#[cfg(feature = "pairings")]
+mod residue;
+
 macro_rules! test_vectors {
     ($projective:ident, $affine:ident, $serialize:ident, $deserialize:ident, $expected:ident) => {
         let mut e = $projective::identity();
