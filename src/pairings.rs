@@ -343,9 +343,14 @@ impl MillerLoopResult {
     /// Whether [`Self::final_exponentiation`] is the identity of [`Gt`]: what a pairing check asks
     /// of the product of its pairings, without the product's value.
     ///
-    /// In the zkVM the host is asked for a witness of that first, and its answer is taken as
-    /// `final_exponentiation_is_identity_given` says. Elsewhere the final exponentiation is
-    /// computed.
+    /// In the zkVM this sends the Miller loop result to the host and checks the returned witness.
+    /// If the host reports that it has no witness, this computes the full final exponentiation.
+    /// The zkVM path is variable-time because it depends on the host's response. On other targets,
+    /// this always computes the full final exponentiation.
+    ///
+    /// # Panics
+    ///
+    /// In the zkVM, panics if the host's response is malformed or the witness fails verification.
     pub fn final_exponentiation_is_identity(&self) -> bool {
         cfg_if::cfg_if! {
             if #[cfg(target_os = "zkvm")] {

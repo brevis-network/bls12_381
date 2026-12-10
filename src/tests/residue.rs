@@ -8,11 +8,12 @@ use crate::fp::Fp;
 use crate::fp12::Fp12;
 use crate::fp6::Fp6;
 use crate::pairings::residue_witness_in;
-use crate::{
-    multi_miller_loop, G1Affine, G1Projective, G2Affine, G2Prepared, G2Projective,
-    MillerLoopResult, Scalar, BLS_X,
-};
+#[cfg(feature = "alloc")]
+use crate::{multi_miller_loop, G1Affine, G1Projective, G2Affine, G2Prepared, G2Projective};
+use crate::{MillerLoopResult, Scalar, BLS_X};
+#[cfg(feature = "alloc")]
 use ff::Field;
+#[cfg(feature = "alloc")]
 use group::Group;
 use num_bigint::BigUint;
 use rand_core::SeedableRng;
@@ -273,6 +274,7 @@ fn the_zkvm_path() {
 
 /// Products of pairings that hold and that do not: the zkVM's path and the computed one agree
 /// with the final exponentiation, including when there are no pairs or a pair has the identity.
+#[cfg(feature = "alloc")]
 #[test]
 fn products_of_pairings_agree_with_the_final_exponentiation() {
     let n = integers();
