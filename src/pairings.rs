@@ -339,6 +339,154 @@ impl MillerLoopResult {
             }
         }
     }
+
+    /// Whether [`Self::final_exponentiation`] is the identity of [`Gt`]: what a pairing check asks
+    /// of the product of its pairings, without the product's value.
+    ///
+    /// In the zkVM this sends the Miller loop result to the host and checks the returned witness.
+    /// If the host reports that it has no witness, this computes the full final exponentiation.
+    /// The zkVM path is variable-time because it depends on the host's response. On other targets,
+    /// this always computes the full final exponentiation.
+    ///
+    /// # Panics
+    ///
+    /// In the zkVM, panics if the host's response is malformed or the witness fails verification.
+    pub fn final_exponentiation_is_identity(&self) -> bool {
+        cfg_if::cfg_if! {
+            if #[cfg(target_os = "zkvm")] {
+                // The host finds the witness; the block only builds the request.
+                pico_patch_libs::unconstrained! {
+                    pico_patch_libs::io::write(
+                        pico_patch_libs::io::FD_BLS12_381_FINAL_EXP,
+                        &self.0.to_bytes(),
+                    );
+                }
+                self.final_exponentiation_is_identity_given(&pico_patch_libs::io::read_vec())
+            } else {
+                self.computed_final_exponentiation_is_identity()
+            }
+        }
+    }
+
+    /// What the zkVM concludes from the host's `answer` about `self`. The witness is the prover's
+    /// to choose: one that fails its check panics, and one that holds settles the question. When
+    /// the host has none, the final exponentiation is computed. An answer that is neither panics.
+    #[cfg(any(target_os = "zkvm", test))]
+    pub(crate) fn final_exponentiation_is_identity_given(&self, answer: &[u8]) -> bool {
+        let witness = residue_witness_in(answer)
+            .expect("the host's answer about the final exponentiation is malformed");
+        match witness {
+            Some(c) => {
+                assert!(
+                    self.has_residue_witness(&c),
+                    "the host's witness of the final exponentiation fails its check"
+                );
+                true
+            }
+            None => self.computed_final_exponentiation_is_identity(),
+        }
+    }
+
+    /// Whether [`Self::final_exponentiation`] is the identity, computed. It raises to `3h`, which
+    /// gives the same answer as `h`: see `has_residue_witness`.
+    fn computed_final_exponentiation_is_identity(&self) -> bool {
+        bool::from(self.final_exponentiation().is_identity())
+    }
+
+    /// Whether `c` witnesses that the final exponentiation of `self` is the identity:
+    ///
+    /// ```text
+    /// self != 0,  c != 0,  c^lambda * conj(self) in Fp6
+    /// ```
+    ///
+    /// for `lambda = q - x`, a multiple of `r`, computed as `c^q * c^|x|` since `x` is negative.
+    /// This is the check of Novakovic and Eagen ("On Proving Pairings", ePrint 2024/640) as gnark
+    /// makes it for BLS12-381, with its factor in `Fp6` left implicit.
+    ///
+    /// The question is whether `self^h = 1` for `h = (q^12 - 1) / r`. Say the product is `t` in
+    /// `Fp6`. `self * conj(self)` is in `Fp6` too, so `c^lambda = self * s` for `s` in `Fp6`, the
+    /// quotient of the two. `c^lambda` raised to `h` is `c` raised to a multiple of `q^12 - 1`,
+    /// which is 1 as `c != 0`; and `q^6 - 1` divides `h`, so `s^h = 1`. Hence `self^h = 1`. The
+    /// other way, whenever `self^h = 1` such a `c` exists, and the host finds one. `s` cannot be
+    /// left out: `lambda = 3 * p^2 * r` for `p = (1 - x) / 3`, while `h` holds 27 and `p` once, so
+    /// not every `self` with `self^h = 1` is a `lambda`-th power. The tests compute the integers.
+    ///
+    /// [`Self::final_exponentiation`] raises to `3h`, not to `h`. `self^h` is 1 or of order `r`,
+    /// and 3 is prime to `r`, so `self^(3h) = 1` exactly when `self^h = 1`: both answer the same
+    /// question.
+    #[cfg(any(target_os = "zkvm", test))]
+    pub(crate) fn has_residue_witness(&self, c: &Fp12) -> bool {
+        if bool::from(self.0.is_zero() | c.is_zero()) {
+            return false;
+        }
+        let c_lambda = c.frobenius_map() * pow_abs_x(c);
+        // The part in w of c^lambda * conj(self) = (a0 + a1 w)(f0 - f1 w) is a1 f0 - a0 f1.
+        c_lambda.c1 * self.0.c0 == c_lambda.c0 * self.0.c1
+    }
+}
+
+/// `f^|x|` for any `f`, by squaring and multiplying: 63 squarings and 5 products. The final
+/// exponentiation's `cycolotomic_exp` squares more cheaply, but only in the cyclotomic subgroup,
+/// where a witness need not lie.
+#[cfg(any(target_os = "zkvm", test))]
+fn pow_abs_x(f: &Fp12) -> Fp12 {
+    let mut res = *f;
+    for i in (0..63).rev() {
+        res = res.square();
+        if (BLS_X >> i) & 1 == 1 {
+            cfg_if::cfg_if! {
+                if #[cfg(target_os = "zkvm")] {
+                    res.mul_inp(f);
+                } else {
+                    res *= f;
+                }
+            }
+        }
+    }
+    res
+}
+
+/// The bytes of a coefficient in `Fp`, and of an element of `Fp12` in the layout of
+/// [`Fp12::to_bytes`]: twelve coefficients, those of `c0` before those of `c1`, and in each the
+/// three coefficients in `Fp2` in order, real part first.
+#[cfg(any(target_os = "zkvm", test))]
+const FP_BYTES: usize = 48;
+#[cfg(any(target_os = "zkvm", test))]
+const FP12_BYTES: usize = 12 * FP_BYTES;
+
+/// The host's answer about a final exponentiation: `Ok(None)` for the one byte 0, which says it
+/// has no witness; `Ok(Some(c))` for the byte 1 then `c`, every coefficient below the modulus;
+/// and `Err` for anything else.
+#[cfg(any(target_os = "zkvm", test))]
+pub(crate) fn residue_witness_in(answer: &[u8]) -> Result<Option<Fp12>, ()> {
+    match answer {
+        [0] => Ok(None),
+        [1, c @ ..] if c.len() == FP12_BYTES => {
+            let fp = |k: usize| -> Result<Fp, ()> {
+                let bytes = c[FP_BYTES * k..FP_BYTES * (k + 1)].try_into().unwrap();
+                Option::from(Fp::from_bytes(bytes)).ok_or(())
+            };
+            let fp2 = |k: usize| -> Result<Fp2, ()> {
+                Ok(Fp2 {
+                    c0: fp(2 * k)?,
+                    c1: fp(2 * k + 1)?,
+                })
+            };
+            Ok(Some(Fp12 {
+                c0: Fp6 {
+                    c0: fp2(0)?,
+                    c1: fp2(1)?,
+                    c2: fp2(2)?,
+                },
+                c1: Fp6 {
+                    c0: fp2(3)?,
+                    c1: fp2(4)?,
+                    c2: fp2(5)?,
+                },
+            }))
+        }
+        _ => Err(()),
+    }
 }
 
 impl<'a> Add<&'a MillerLoopResult> for &MillerLoopResult {
